@@ -51,7 +51,6 @@ ignore = [
     "RUSTSEC-2026-0247", # bitmaps unmaintained — via chitchat 0.9
     "RUSTSEC-2025-0057", # fxhash unmaintained — via chitchat 0.9
     "RUSTSEC-2026-0258", # h2 0.3 empty DATA frames — via hyper 0.14 (eventsource-client 0.13)
-    "RUSTSEC-2024-0421", # idna 0.5 punycode — url 2.5.2 (pinned for Rust 1.85 compat)
     "RUSTSEC-2026-0250", # im-rc unmaintained — via chitchat 0.9
     "RUSTSEC-2024-0384", # instant unmaintained — via sled 0.34
     "RUSTSEC-2024-0436", # paste unmaintained — via steel-core 0.7
@@ -73,4 +72,10 @@ ignore = [
     # webpki 0.101.7 (the EOL rustls 0.21 line's bundle; retirement = D33).
     # Fixed only in webpki >=0.103.16, which the 0.23 server path now carries.
     "RUSTSEC-2026-0382", # webpki 0.101 distrusted-emSign intermediates accepted
+    # chrono 0.4.45 is a direct dependency of nearly every crate and
+    # RUSTSEC-2026-0543 marks it unmaintained with no safe upgrade: the
+    # successor (jiff or time) is a dependency decision the owner has not
+    # taken, parked as plan row D76. The advisory reports unmaintainedness
+    # only; no defect is being accepted.
+    "RUSTSEC-2026-0543", # chrono unmaintained — successor decision parked (D76)
 ]

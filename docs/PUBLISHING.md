@@ -410,7 +410,11 @@ serde-visible enum addition — roll forward.
   crates it interoperates with, exact-pinned to the 59 line
   (rust-version 1.85, exactly the workspace toolchain floor; later
   arrow lines can raise their MSRV the way `image` 0.25.6 did, so the
-  pins are exact, the fastembed/image precedent). Default features keep
+  pins are exact, the fastembed/image precedent). **Security bump
+  (2026-12-03, plan row D76):** the four pins moved 59.3.0 → 59.3.3 for
+  RUSTSEC-2026-0595 (parquet wrote bloom filters as plaintext under
+  encryption); `parquet` 59.3.3 requires the arrow crates on the same
+  patch, and the 60 line needs Rust 1.88. Default features keep
   the stock codecs (snap/brotli/deflate/lz4/zstd) so real-world files
   read without surprises. Alternatives, recorded so they are not
   relitigated: `duckdb` (C++ binary surface in a leaf adapter; also

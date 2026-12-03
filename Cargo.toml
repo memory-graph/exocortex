@@ -121,10 +121,13 @@ image = "=0.25.5"
 # apache-arrow-rs 59 line: rust-version 1.85, exactly the workspace floor.
 # Exact pins because later arrow lines can raise their MSRV (the fastembed/
 # image 0.25.6 precedent); leaf-crate use only, never kernel or SDK.
-arrow-array  = "=59.3.0"
-arrow-cast   = "=59.3.0"
-arrow-schema = "=59.3.0"
-parquet      = "=59.3.0"
+# The 59.3.3 patch line is the RUSTSEC-2026-0595 fix (parquet wrote bloom
+# filters as plaintext under encryption); parquet 59.3.3 requires the arrow
+# crates on the same patch, so all four pins moved together.
+arrow-array  = "=59.3.3"
+arrow-cast   = "=59.3.3"
+arrow-schema = "=59.3.3"
+parquet      = "=59.3.3"
 # Iceberg manifests are Avro object container files (D1 iceberg flavor).
 # apache-avro 0.21 declares rust-version 1.85.0 — exactly the workspace
 # floor (the same discipline as the arrow 59 exact pin); leaf-crate use
