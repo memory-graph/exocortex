@@ -290,6 +290,22 @@ fn adopt_shifted_relationship(edge: &falkordb::Edge) -> Result<Relationship, Sto
     Ok(relationship)
 }
 
+/// An aggregate count from FalkorDB. `count()` answers an integer, while a
+/// `sum()` wrapped in `coalesce()` answers an integral float.
+fn decode_aggregate_count(
+    value: Option<&FalkorValue>,
+    key: &'static str,
+) -> Result<u64, StorageError> {
+    match value {
+        Some(FalkorValue::I64(count)) if *count >= 0 => Ok(*count as u64),
+        Some(FalkorValue::F64(count)) if *count >= 0.0 && count.fract() == 0.0 => Ok(*count as u64),
+        other => Err(StorageError::CorruptMetadata {
+            key,
+            detail: format!("expected one non-negative integer count, got {other:?}"),
+        }),
+    }
+}
+
 /// Read the raw persisted pin value (OC-PRD D4). `None` means the
 /// graph has no pin row yet; any non-string value is corruption.
 /// Whether the string is a legacy v1 64-hex value or a scheme-2 JSON
@@ -2652,15 +2668,14 @@ impl Storage for FalkorStorage {
                 false,
             )
             .await?;
-        let resumed = match rows.first().and_then(|row| row.first()) {
-            Some(FalkorValue::I64(count)) if *count >= 0 => *count as u32,
-            _ => {
-                return Err(StorageError::CorruptMetadata {
-                    key: "ingest_effect_resume",
-                    detail: "the resume counter is not a non-negative integer".into(),
-                });
-            }
-        };
+        let resumed = u32::try_from(decode_aggregate_count(
+            rows.first().and_then(|row| row.first()),
+            "ingest_effect_resume",
+        )?)
+        .map_err(|_| StorageError::CorruptMetadata {
+            key: "ingest_effect_resume",
+            detail: "the resume counter exceeds the u32 range".into(),
+        })?;
         self.run_template(
             "ingest_effect_resume_build_write",
             &serde_json::json!({ "build": build }),
@@ -2681,16 +2696,9 @@ impl Storage for FalkorStorage {
         let row = rows
             .first()
             .ok_or_else(|| StorageError::Backend("ingest effect backlog returned no row".into()))?;
-        let count = |index: usize| match row.get(index) {
-            Some(FalkorValue::I64(count)) if *count >= 0 => Ok(*count as u64),
-            _ => Err(StorageError::CorruptMetadata {
-                key: "ingest_effect_backlog",
-                detail: "a backlog count is not a non-negative integer".into(),
-            }),
-        };
         Ok(crate::IngestEffectBacklog {
-            pending: count(0)?,
-            parked: count(1)?,
+            pending: decode_aggregate_count(row.first(), "ingest_effect_backlog")?,
+            parked: decode_aggregate_count(row.get(1), "ingest_effect_backlog")?,
         })
     }
 
@@ -4868,6 +4876,36 @@ mod row_decode_tests {
             ("lsn", FalkorValue::String(SHIFTED_ROW_JSON.into())),
         ])
         .contains("missing props_json"));
+    }
+
+    #[test]
+    fn aggregate_counts_accept_integers_and_integral_floats_only() {
+        // FalkorDB answers `count()` with an integer and a `sum()` wrapped
+        // in `coalesce()` with an integral float; both are counts.
+        assert_eq!(
+            decode_aggregate_count(Some(&FalkorValue::I64(3)), "k").unwrap(),
+            3
+        );
+        assert_eq!(
+            decode_aggregate_count(Some(&FalkorValue::F64(3.0)), "k").unwrap(),
+            3
+        );
+        for not_a_count in [
+            FalkorValue::F64(2.5),
+            FalkorValue::F64(-1.0),
+            FalkorValue::I64(-1),
+            FalkorValue::String("3".into()),
+            FalkorValue::None,
+        ] {
+            assert!(matches!(
+                decode_aggregate_count(Some(&not_a_count), "k"),
+                Err(StorageError::CorruptMetadata { key: "k", .. })
+            ));
+        }
+        assert!(matches!(
+            decode_aggregate_count(None, "k"),
+            Err(StorageError::CorruptMetadata { key: "k", .. })
+        ));
     }
 
     #[test]
