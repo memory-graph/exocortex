@@ -49,11 +49,9 @@ review's three rows moved as follows. **D74 closed** (commits `dc52cfa`
 and `09bf6e5`): the storage read adopts the 2026-09-29 row shape, the
 drainer parks an undeliverable effect after five attempts and moves on,
 and the backlog is a gauge; the row carries the container-side test
-evidence and the behavioral fail-without-it runs. CI run 47140215215
-on `137be16` is green on all four shards (that sha was pushed as main;
-its own run, 47167308209, had lint and fixtures green and tests and
-xtask-gates still running at pause — same tree, same result expected).
-GitHub #14 stays open until a release ships the fix. **D76 closed**
+evidence and the behavioral fail-without-it runs. CI runs 47140215215
+(branch) and 47167308209 (main) are both green on all four shards for
+`137be16`. GitHub #14 stays open until a release ships the fix. **D76 closed**
 (`b10c090`): three RustSec advisories published since 11-14 had turned
 the deny gate red on every tree — `url` 2.5.9, the arrow-rs pins on
 59.3.3, and a reasoned `deny.toml` ignore for unmaintained `chrono`
