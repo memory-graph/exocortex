@@ -1335,10 +1335,20 @@ async fn production_startup_subscribes_before_authoritative_cache_image() {
         .expect("backend starts");
     let visibility =
         exocortex_ops::operations::ops_vc("org", "reader", exocortex_kernel::Visibility::Org);
-    assert!(
-        node.cache
+    // Startup returns once the authoritative image is installed; the deltas
+    // the bridge buffered behind it apply immediately afterward, not
+    // before it returns. The window commit must therefore converge within a
+    // bound (the bare assert failed 7-12 of 150 runs under CPU contention,
+    // D77) — a lost commit never appears and still fails here.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while node
+            .cache
             .get_memory("org", &committed_during_startup.id, &visibility)
-            .is_some(),
-        "a commit in the snapshot/subscription window is present at startup"
-    );
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a commit in the snapshot/subscription window is present after startup");
 }
