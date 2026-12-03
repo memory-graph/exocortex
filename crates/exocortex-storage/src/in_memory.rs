@@ -52,6 +52,9 @@ struct InMemoryInner {
     settled_ingest: Mutex<HashMap<IngestBatchKey, SettledIngestBatch>>,
     ingest_effects: Mutex<HashMap<smol_str::SmolStr, InMemoryIngestEffect>>,
     ingest_effect_generation: AtomicU64,
+    /// The build that last resumed parked effects (D74); a different
+    /// build resumes them again so a shipped fix heals the backlog.
+    ingest_effect_resume_build: Mutex<Option<String>>,
     #[cfg(feature = "testing")]
     pending_ingest_effect_reads: AtomicU64,
     governed_imports: Mutex<std::collections::HashSet<String>>,
@@ -66,6 +69,8 @@ struct InMemoryInner {
     fail_next_ingest_commit: AtomicBool,
     #[cfg(feature = "testing")]
     fail_next_ingest_cleanup: AtomicBool,
+    #[cfg(feature = "testing")]
+    unacknowledgeable_ingest_effect: Mutex<Option<smol_str::SmolStr>>,
     #[cfg(test)]
     fence_checkpoint: Mutex<Option<std::sync::Arc<FenceCheckpoint>>>,
     #[cfg(test)]
@@ -99,6 +104,8 @@ struct InMemoryIngestEffect {
     delivery_generation: Option<u64>,
     retain_legacy_identity: bool,
     claim: Option<(smol_str::SmolStr, std::time::Instant)>,
+    /// Failed deliveries counted by `fail_ingest_effect` (D74).
+    attempts: u32,
 }
 
 #[derive(Clone)]
@@ -188,6 +195,7 @@ impl InMemoryStorage {
                 settled_ingest: Default::default(),
                 ingest_effects: Default::default(),
                 ingest_effect_generation: AtomicU64::new(0),
+                ingest_effect_resume_build: Default::default(),
                 #[cfg(feature = "testing")]
                 pending_ingest_effect_reads: AtomicU64::new(0),
                 governed_imports: Default::default(),
@@ -199,6 +207,8 @@ impl InMemoryStorage {
                 fail_next_ingest_commit: AtomicBool::new(false),
                 #[cfg(feature = "testing")]
                 fail_next_ingest_cleanup: AtomicBool::new(false),
+                #[cfg(feature = "testing")]
+                unacknowledgeable_ingest_effect: Default::default(),
                 mutation_gate: Default::default(),
                 #[cfg(test)]
                 fence_checkpoint: Default::default(),
@@ -245,6 +255,15 @@ impl InMemoryStorage {
         self.inner
             .fail_next_ingest_cleanup
             .store(true, Ordering::SeqCst);
+    }
+    /// Make every acknowledgement of one effect fail, for as long as the
+    /// effect stays unacknowledged: the deterministic poison-effect shape
+    /// the drainer must park and move past (D74).
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn reject_ingest_effect_acknowledgement(&self, effect_id: &str) {
+        *self.inner.unacknowledgeable_ingest_effect.lock().unwrap() =
+            Some(smol_str::SmolStr::new(effect_id));
     }
     /// Fail the next bulk stream after `after` valid rows (Dreams/cache fault tests).
     #[doc(hidden)]
@@ -617,6 +636,7 @@ impl InMemoryStorage {
                     delivery_generation: None,
                     retain_legacy_identity: false,
                     claim: None,
+                    attempts: 0,
                 },
             );
         }
@@ -968,10 +988,13 @@ impl Storage for InMemoryStorage {
         }) {
             return Ok(None);
         }
+        let max_attempts = u32::try_from(MAX_INGEST_EFFECT_ATTEMPTS).unwrap_or(u32::MAX);
         let mut eligible = effects
             .iter()
             .filter(|(_, row)| {
-                !row.acknowledged && row.claim.as_ref().is_none_or(|(_, until)| *until <= now)
+                !row.acknowledged
+                    && row.attempts < max_attempts
+                    && row.claim.as_ref().is_none_or(|(_, until)| *until <= now)
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
@@ -1028,6 +1051,19 @@ impl Storage for InMemoryStorage {
         effect_id: &str,
         claim_token: &str,
     ) -> Result<bool, StorageError> {
+        #[cfg(feature = "testing")]
+        if self
+            .inner
+            .unacknowledgeable_ingest_effect
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|rejected| rejected.as_str() == effect_id)
+        {
+            return Err(StorageError::Backend(
+                "injected permanent acknowledgement failure".into(),
+            ));
+        }
         let _gate = self.inner.mutation_gate.lock().unwrap();
         let mut effects = self.inner.ingest_effects.lock().unwrap();
         let Some(row) = effects.get_mut(effect_id) else {
@@ -1087,6 +1123,64 @@ impl Storage for InMemoryStorage {
         }
         row.cleanup_complete = true;
         Ok(true)
+    }
+    async fn fail_ingest_effect(
+        &self,
+        effect_id: &str,
+        claim_token: &str,
+        _error: &str,
+    ) -> Result<bool, StorageError> {
+        let _gate = self.inner.mutation_gate.lock().unwrap();
+        let mut effects = self.inner.ingest_effects.lock().unwrap();
+        let Some(row) = effects.get_mut(effect_id) else {
+            return Ok(false);
+        };
+        if row.acknowledged
+            || !matches!(&row.claim, Some((token, _)) if token.as_str() == claim_token)
+        {
+            return Ok(false);
+        }
+        row.claim = None;
+        row.attempts = row.attempts.saturating_add(1);
+        Ok(i64::from(row.attempts) >= MAX_INGEST_EFFECT_ATTEMPTS)
+    }
+    async fn resume_parked_ingest_effects(&self, build: &str) -> Result<u32, StorageError> {
+        let _gate = self.inner.mutation_gate.lock().unwrap();
+        if self
+            .inner
+            .ingest_effect_resume_build
+            .lock()
+            .unwrap()
+            .as_deref()
+            == Some(build)
+        {
+            return Ok(0);
+        }
+        let resumed = self
+            .inner
+            .ingest_effects
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter(|row| {
+                !row.acknowledged && i64::from(row.attempts) >= MAX_INGEST_EFFECT_ATTEMPTS
+            })
+            .map(|row| {
+                row.attempts = 0;
+                1
+            })
+            .sum::<u32>();
+        *self.inner.ingest_effect_resume_build.lock().unwrap() = Some(build.to_owned());
+        Ok(resumed)
+    }
+    async fn ingest_effect_backlog(&self) -> Result<IngestEffectBacklog, StorageError> {
+        let effects = self.inner.ingest_effects.lock().unwrap();
+        let mut backlog = IngestEffectBacklog::default();
+        for row in effects.values().filter(|row| !row.acknowledged) {
+            backlog.pending += 1;
+            backlog.parked += u64::from(i64::from(row.attempts) >= MAX_INGEST_EFFECT_ATTEMPTS);
+        }
+        Ok(backlog)
     }
     async fn promote_memory_visibility_audited(
         &self,

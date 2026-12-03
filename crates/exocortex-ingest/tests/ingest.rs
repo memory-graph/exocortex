@@ -1189,6 +1189,86 @@ async fn durable_post_ingest_effects_release_admission_and_drain_once() {
     drainer.abort();
 }
 
+// D74: GitHub #14 — one effect that can never be acknowledged held the
+// org's whole outbox behind its expired claim (677 of 678 effects pending on
+// the owner's graph). The drainer must park it and keep draining.
+#[tokio::test]
+async fn poison_post_ingest_effect_parks_and_later_effects_still_drain() {
+    let base = server();
+    let dreams = Arc::new(exocortex_dreams::DreamsEngine::new(
+        base.storage.clone(),
+        exocortex_dreams::trigger::DreamsTrigger {
+            memory_threshold: u32::MAX,
+            edge_threshold: u32::MAX,
+            age_floor_days: u32::MAX,
+            min_interval_hours: 0,
+        },
+        0.01,
+        0.05,
+        false,
+        "parked-effect".into(),
+    ));
+    let srv = Arc::new(base.with_dreams(dreams.clone()));
+    registered(&srv, 3).await;
+
+    let mut poison = batch(vec![draft("poison", "Fix", 1)]);
+    poison.batch_id = "0000-poison".into();
+    poison.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
+    assert!(
+        srv.submit(tonic::Request::new(sign(poison, [5; 32])))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+            > 0
+    );
+    let poison_effect = srv.storage.pending_ingest_effects(10).await.unwrap()[0].clone();
+    assert!(poison_effect.effect_id.contains("0000-poison"));
+    srv.storage
+        .reject_ingest_effect_acknowledgement(poison_effect.effect_id.as_str());
+
+    let mut healthy = batch(vec![draft("healthy", "Fix", 1)]);
+    healthy.batch_id = "ffff-healthy".into();
+    healthy.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
+    assert!(
+        srv.submit(tonic::Request::new(sign(healthy, [5; 32])))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+            > 0
+    );
+
+    let drainer = tokio::spawn(srv.clone().run_post_ingest_effects());
+    let parked = exocortex_storage::IngestEffectBacklog {
+        pending: 1,
+        parked: 1,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while srv.storage.ingest_effect_backlog().await.unwrap() != parked
+            || !srv
+                .storage
+                .pending_ingest_effect_cleanups(10)
+                .await
+                .unwrap()
+                .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the poison effect parks and the effect behind it drains to cleanup");
+    assert!(
+        srv.storage
+            .claim_ingest_effect("late-worker", 30_000)
+            .await
+            .unwrap()
+            .is_none(),
+        "a parked effect is not re-claimed"
+    );
+    drainer.abort();
+}
+
 #[tokio::test]
 async fn production_drainer_recovers_acknowledged_cleanup_after_failure() {
     let base = server();

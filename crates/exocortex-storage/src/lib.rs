@@ -27,9 +27,10 @@ pub use types::{
     memory_visible, relationship_visible, AuditEvent, ClaimedPostIngestEffect, CommitRecord,
     CycleJournalRecord, CycleJournalState, CypherQuery, Direction, DiscoveryAcceptance,
     DiscoveryProposal, DiscoveryRecord, Embedding, FencedBatchCommit, FencedRestore, GraphSnapshot,
-    IngestBatchKey, IngestCommitOutcome, IngestRegionDelta, Invalidation, LeaseKey, MemoryFilter,
-    OwnerLease, PostIngestEffect, RegionKey, ResultSet, SettledIngestBatch, StorageBackendId,
-    StorageCapabilities, TraversalSpec, VisibilityContext,
+    IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta, Invalidation,
+    LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, ResultSet, SettledIngestBatch,
+    StorageBackendId, StorageCapabilities, TraversalSpec, VisibilityContext,
+    MAX_INGEST_EFFECT_ATTEMPTS,
 };
 
 /// Result alias for storage operations (§6.1).

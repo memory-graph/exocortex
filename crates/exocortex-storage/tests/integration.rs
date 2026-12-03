@@ -16,9 +16,9 @@ use exocortex_kernel::{
 use exocortex_pack_dev_v1::pack_def;
 use exocortex_storage::{
     AuditEvent, CypherQuery, DiscoveryAcceptance, DiscoveryProposal, DiscoveryRecord, FalkorConfig,
-    FalkorStorage, IngestBatchKey, IngestCommitOutcome, IngestRegionDelta, Invalidation, LeaseKey,
-    MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, Storage, StorageError, TraversalSpec,
-    VisibilityContext,
+    FalkorStorage, IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta,
+    Invalidation, LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, Storage,
+    StorageError, TraversalSpec, VisibilityContext, MAX_INGEST_EFFECT_ATTEMPTS,
 };
 use futures::StreamExt;
 use std::sync::Arc;
@@ -476,6 +476,44 @@ itest!(
             .map(|relationship| relationship.id)
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(ids, [first.id, second.id].into_iter().collect());
+    }
+);
+
+// D74: twenty rows in this shape blocked the owner's whole post-ingest
+// outbox, because the reasoning writeback asked for their ids.
+itest!(
+    batch_relationship_lookup_adopts_a_shifted_pre_canonical_row,
+    {
+        let s = connect("shifted-relationship-row").await;
+        let a = mem("shifted-a", 3, Visibility::Org);
+        let b = mem("shifted-b", 3, Visibility::Org);
+        let edge = rel(a.id, b.id, exocortex_kernel::kinds::SOLVES.0);
+        s.upsert_batch(&[a, b], &[edge.clone()]).await.unwrap();
+        let canonical = serde_json::to_value(
+            s.get_relationships(&[edge.id])
+                .await
+                .unwrap()
+                .pop()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Rewind the row to the 2026-09-29 shape: every value one column
+        // to the right, the JSON under `lsn`, no `props_json`.
+        s.query_cypher(&CypherQuery {
+            template_id: "integration_shift_relationship_row",
+            params: serde_json::json!({ "rel_id": id_hex(&edge.id.0) }),
+            read_only: false,
+            deadline: Utc::now() + Duration::seconds(5),
+        })
+        .await
+        .unwrap();
+        let rows = s
+            .get_relationships(&[edge.id])
+            .await
+            .expect("the shifted row is adopted instead of failing the whole read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(serde_json::to_value(&rows[0]).unwrap(), canonical);
     }
 );
 
@@ -1385,6 +1423,111 @@ itest!(distinct_ingest_effect_claims_are_globally_serialized, {
     assert_eq!(second.effect.effect_id.as_str(), "effect-b");
     assert!(!second.retain_legacy_identity);
     assert!(second.delivery_generation > first.delivery_generation);
+});
+
+// D74: one effect that can never be delivered must not hold every later
+// effect behind its expired claim.
+itest!(poison_effect_parks_and_only_a_new_build_resumes_it, {
+    let store = connect("parked-effect").await;
+    for effect_id in ["0000-poison", "ffff-healthy"] {
+        let key = IngestBatchKey {
+            org_id: "test-org".into(),
+            producer_id: "producer".into(),
+            batch_id: format!("parked-{effect_id}-{}", graph_suffix()).into(),
+        };
+        let effect = PostIngestEffect {
+            effect_id: effect_id.into(),
+            session_memory_ids: vec![],
+            region_deltas: vec![],
+        };
+        assert!(matches!(
+            store
+                .commit_ingest_batch_with_effect(&key, &[], &[], 0, &effect)
+                .await
+                .unwrap(),
+            IngestCommitOutcome::Committed { .. }
+        ));
+    }
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.0").await.unwrap(),
+        0
+    );
+
+    // Every failure releases the claim at once, so the bound is five quick
+    // attempts rather than five expired 30s leases.
+    for attempt in 1..=MAX_INGEST_EFFECT_ATTEMPTS {
+        let claimed = store
+            .claim_ingest_effect("worker", 30_000)
+            .await
+            .unwrap()
+            .expect("a claimable effect");
+        assert_eq!(claimed.effect.effect_id.as_str(), "0000-poison");
+        let parked = store
+            .fail_ingest_effect("0000-poison", "worker", "boom")
+            .await
+            .unwrap();
+        assert_eq!(parked, attempt == MAX_INGEST_EFFECT_ATTEMPTS);
+    }
+
+    let healthy = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("the effect behind the parked one is claimable");
+    assert_eq!(healthy.effect.effect_id.as_str(), "ffff-healthy");
+    assert!(store
+        .acknowledge_ingest_effect("ffff-healthy", "worker")
+        .await
+        .unwrap());
+    assert_eq!(
+        store.ingest_effect_backlog().await.unwrap(),
+        IngestEffectBacklog {
+            pending: 1,
+            parked: 1
+        }
+    );
+
+    // The same build leaves parked work parked.
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.0").await.unwrap(),
+        0
+    );
+    assert!(store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.1").await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.ingest_effect_backlog().await.unwrap(),
+        IngestEffectBacklog {
+            pending: 1,
+            parked: 0
+        }
+    );
+
+    // A lost claim records nothing.
+    let resumed = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("the resumed effect is claimable");
+    assert_eq!(resumed.effect.effect_id.as_str(), "0000-poison");
+    assert!(!store
+        .fail_ingest_effect("0000-poison", "not-the-worker", "boom")
+        .await
+        .unwrap());
+    assert!(
+        store
+            .claim_ingest_effect("other-worker", 30_000)
+            .await
+            .unwrap()
+            .is_none(),
+        "the rightful claim is still held"
+    );
 });
 
 itest!(reclaim_of_pre_generation_claim_retains_legacy_identity, {

@@ -78,6 +78,22 @@ pub struct ClaimedPostIngestEffect {
     pub retain_legacy_identity: bool,
 }
 
+/// Delivery attempts one post-ingest effect may fail before the drainer
+/// parks it and moves on to later effects (D74). One undeliverable effect
+/// must never hold the org's whole outbox behind it; parked work resumes
+/// when a different build starts, so a shipped fix heals it.
+pub const MAX_INGEST_EFFECT_ATTEMPTS: i64 = 5;
+
+/// Unacknowledged post-ingest effects, split into claimable and parked.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IngestEffectBacklog {
+    /// Unacknowledged effects, parked ones included.
+    pub pending: u64,
+    /// Effects that exhausted `MAX_INGEST_EFFECT_ATTEMPTS` and wait for a
+    /// new build to resume.
+    pub parked: u64,
+}
+
 /// Result of the atomic dedup-claim plus graph commit boundary.
 #[derive(Clone, Debug)]
 pub enum IngestCommitOutcome {

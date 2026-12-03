@@ -9,8 +9,9 @@ use exocortex_kernel::{
 use exocortex_pack_dev_v1::pack_def;
 use exocortex_storage::{
     memory_visible, AuditEvent, DiscoveryAcceptance, DiscoveryProposal, DiscoveryRecord,
-    FencedRestore, InMemoryStorage, IngestBatchKey, IngestCommitOutcome, IngestRegionDelta,
-    LeaseKey, MemoryFilter, PostIngestEffect, RegionKey, Storage, StorageError, VisibilityContext,
+    FencedRestore, InMemoryStorage, IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog,
+    IngestRegionDelta, LeaseKey, MemoryFilter, PostIngestEffect, RegionKey, Storage, StorageError,
+    VisibilityContext, MAX_INGEST_EFFECT_ATTEMPTS,
 };
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -793,6 +794,111 @@ async fn ingest_claim_is_single_winner_and_replays_original_result() {
         count += 1;
     }
     assert_eq!(count, 1, "only the winning batch may mutate storage");
+}
+
+// D74: the double mirrors the live claim query — one undeliverable effect
+// parks after a bound instead of holding every later effect behind it.
+#[tokio::test]
+async fn poison_effect_parks_and_only_a_new_build_resumes_it() {
+    let store = InMemoryStorage::new(ontology());
+    async fn commit(store: &InMemoryStorage, batch_id: &str) {
+        let key = IngestBatchKey {
+            org_id: "org".into(),
+            producer_id: "producer".into(),
+            batch_id: batch_id.into(),
+        };
+        let effect = PostIngestEffect {
+            effect_id: format!("{{\"batch_id\":\"{batch_id}\"}}").into(),
+            session_memory_ids: vec![],
+            region_deltas: vec![],
+        };
+        store
+            .commit_ingest_batch_with_effect(&key, &[], &[], 0, &effect)
+            .await
+            .unwrap();
+    }
+    commit(&store, "0000-poison").await;
+    commit(&store, "ffff-healthy").await;
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.0").await.unwrap(),
+        0
+    );
+
+    // Every failure releases the claim at once, so the bound is five quick
+    // attempts rather than five expired 30s leases.
+    for attempt in 1..=MAX_INGEST_EFFECT_ATTEMPTS {
+        let claimed = store
+            .claim_ingest_effect("worker", 30_000)
+            .await
+            .unwrap()
+            .expect("a claimable effect");
+        assert!(claimed.effect.effect_id.contains("0000-poison"));
+        let parked = store
+            .fail_ingest_effect(&claimed.effect.effect_id, "worker", "boom")
+            .await
+            .unwrap();
+        assert_eq!(parked, attempt == MAX_INGEST_EFFECT_ATTEMPTS);
+    }
+
+    let healthy = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("the effect behind the parked one is claimable");
+    assert!(healthy.effect.effect_id.contains("ffff-healthy"));
+    assert!(store
+        .acknowledge_ingest_effect(&healthy.effect.effect_id, "worker")
+        .await
+        .unwrap());
+    assert_eq!(
+        store.ingest_effect_backlog().await.unwrap(),
+        IngestEffectBacklog {
+            pending: 1,
+            parked: 1
+        }
+    );
+
+    // The same build leaves parked work parked.
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.0").await.unwrap(),
+        0
+    );
+    assert!(store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.1").await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.ingest_effect_backlog().await.unwrap(),
+        IngestEffectBacklog {
+            pending: 1,
+            parked: 0
+        }
+    );
+
+    // A lost claim records nothing.
+    let resumed = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("the resumed effect is claimable");
+    assert!(resumed.effect.effect_id.contains("0000-poison"));
+    assert!(!store
+        .fail_ingest_effect(&resumed.effect.effect_id, "not-the-worker", "boom")
+        .await
+        .unwrap());
+    assert!(
+        store
+            .claim_ingest_effect("other-worker", 30_000)
+            .await
+            .unwrap()
+            .is_none(),
+        "the rightful claim is still held"
+    );
 }
 
 #[tokio::test]

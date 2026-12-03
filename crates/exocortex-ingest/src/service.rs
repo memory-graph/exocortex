@@ -2302,7 +2302,19 @@ impl<S: Storage + 'static> IngestServer<S> {
     /// permits or losing crash-recovery state.
     pub async fn run_post_ingest_effects(self: Arc<Self>) {
         const CLAIM_LEASE_MS: i64 = 30_000;
+        const BACKLOG_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+        // D74: only a different build resumes parked effects, so rebooting
+        // the same binary never re-runs work it already parked.
+        const RESUME_BUILD: &str = env!("CARGO_PKG_VERSION");
         let mut delay = std::time::Duration::from_millis(25);
+        let mut backlog_refreshed: Option<std::time::Instant> = None;
+        if let Err(error) = self
+            .storage
+            .resume_parked_ingest_effects(RESUME_BUILD)
+            .await
+        {
+            tracing::warn!(%error, "parked post-ingest effects were not resumed");
+        }
         loop {
             match self.storage.pending_ingest_effect_cleanups(1).await {
                 Ok(cleanups) if !cleanups.is_empty() => {
@@ -2340,6 +2352,10 @@ impl<S: Storage + 'static> IngestServer<S> {
                 .await
             {
                 Ok(None) => {
+                    if backlog_refreshed.is_none_or(|at| at.elapsed() >= BACKLOG_REFRESH) {
+                        backlog_refreshed = Some(std::time::Instant::now());
+                        self.refresh_ingest_effect_backlog().await;
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = self.post_ingest_notify.notified() => {
@@ -2382,7 +2398,12 @@ impl<S: Storage + 'static> IngestServer<S> {
                     match result {
                         Ok(()) => delay = std::time::Duration::from_millis(25),
                         Err(error) => {
-                            tracing::warn!(%error, effect_id = %effect.effect_id, "post-ingest effect delivery retrying after claim expiry");
+                            // D74: the claim is released and the attempt
+                            // counted, so one undeliverable effect parks
+                            // after a bound instead of holding every later
+                            // effect behind its expired lease.
+                            self.record_failed_delivery(&effect, &claim_token, &error)
+                                .await;
                             tokio::time::sleep(delay).await;
                             delay = (delay * 2).min(std::time::Duration::from_secs(5));
                         }
@@ -2393,6 +2414,60 @@ impl<S: Storage + 'static> IngestServer<S> {
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_secs(5));
                 }
+            }
+        }
+    }
+
+    /// D74: a failed delivery releases its claim and counts one attempt.
+    /// An effect that keeps failing is parked and said once at ERROR;
+    /// the drainer then moves on to later effects.
+    async fn record_failed_delivery(
+        &self,
+        effect: &PostIngestEffect,
+        claim_token: &str,
+        error: &str,
+    ) {
+        let parked = match self
+            .storage
+            .fail_ingest_effect(effect.effect_id.as_str(), claim_token, error)
+            .await
+        {
+            Ok(parked) => parked,
+            Err(record_error) => {
+                tracing::warn!(
+                    error = %record_error,
+                    effect_id = %effect.effect_id,
+                    "post-ingest delivery failure was not recorded"
+                );
+                false
+            }
+        };
+        if parked {
+            metrics::counter!("exocortex_ingest_effects_parked_total").increment(1);
+            tracing::error!(
+                effect_id = %effect.effect_id,
+                error = %error,
+                "post-ingest effect parked after repeated delivery failures; later effects continue and a new build resumes it"
+            );
+        } else {
+            tracing::warn!(
+                effect_id = %effect.effect_id,
+                error = %error,
+                "post-ingest effect delivery failed; retrying"
+            );
+        }
+    }
+
+    /// D74: publish the unacknowledged post-ingest backlog so a stuck
+    /// outbox is visible without reading node logs.
+    async fn refresh_ingest_effect_backlog(&self) {
+        match self.storage.ingest_effect_backlog().await {
+            Ok(backlog) => {
+                metrics::gauge!("exocortex_ingest_effects_pending").set(backlog.pending as f64);
+                metrics::gauge!("exocortex_ingest_effects_parked").set(backlog.parked as f64);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "post-ingest backlog is unreadable");
             }
         }
     }

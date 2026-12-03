@@ -248,13 +248,46 @@ fn relationship_from_value(v: &FalkorValue) -> Result<Relationship, StorageError
             "expected a relationship edge, got: {v:?}"
         )));
     };
-    let Some(FalkorValue::String(json)) = edge.properties.get("props_json") else {
-        return Err(StorageError::Backend(
-            "relationship edge missing props_json".into(),
-        ));
+    let json = match edge.properties.get("props_json") {
+        Some(FalkorValue::String(json)) => json,
+        // A row from a pre-canonical writer keeps its JSON under `lsn`
+        // (D74). Only that exact shape is adopted; any other gap fails
+        // closed and names the row.
+        _ => return adopt_shifted_relationship(edge),
     };
     serde_json::from_str(json)
         .map_err(|error| StorageError::Backend(format!("bad rel props_json: {error}")))
+}
+
+/// Decode a relationship row written positionally shifted before the
+/// canonical layout existed: the row's JSON landed under `lsn` and
+/// `props_json` never did (D74). The stored JSON must parse and carry the
+/// edge's own id; the edge's scalar columns are left as written.
+fn adopt_shifted_relationship(edge: &falkordb::Edge) -> Result<Relationship, StorageError> {
+    let missing = || {
+        let mut columns: Vec<_> = edge.properties.keys().map(String::as_str).collect();
+        columns.sort_unstable();
+        let id = match edge.properties.get("id") {
+            Some(FalkorValue::String(id)) => id.as_str(),
+            _ => "<no id>",
+        };
+        StorageError::Backend(format!(
+            "relationship edge {id} of type {} is missing props_json (columns: {})",
+            edge.relationship_type,
+            columns.join(", ")
+        ))
+    };
+    let Some(FalkorValue::String(json)) = edge.properties.get("lsn") else {
+        return Err(missing());
+    };
+    let relationship: Relationship = serde_json::from_str(json).map_err(|_| missing())?;
+    let Some(FalkorValue::String(id)) = edge.properties.get("id") else {
+        return Err(missing());
+    };
+    if hex(&relationship.id.0) != *id {
+        return Err(missing());
+    }
+    Ok(relationship)
 }
 
 /// Read the raw persisted pin value (OC-PRD D4). `None` means the
@@ -2497,6 +2530,7 @@ impl Storage for FalkorStorage {
                 &serde_json::json!({
                     "claim_token": claim_token,
                     "lease_ms": lease_ms,
+                    "max_attempts": crate::MAX_INGEST_EFFECT_ATTEMPTS,
                 }),
                 false,
             )
@@ -2569,6 +2603,95 @@ impl Storage for FalkorStorage {
             )
             .await?
             .is_empty())
+    }
+
+    async fn fail_ingest_effect(
+        &self,
+        effect_id: &str,
+        claim_token: &str,
+        error: &str,
+    ) -> Result<bool, StorageError> {
+        // The graph holds a bounded diagnosis; the node log has the whole error.
+        let error: String = error.chars().take(480).collect();
+        let rows = self
+            .run_template(
+                "ingest_effect_delivery_failed",
+                &serde_json::json!({
+                    "effect_id": effect_id,
+                    "claim_token": claim_token,
+                    "error": error,
+                    "max_attempts": crate::MAX_INGEST_EFFECT_ATTEMPTS,
+                }),
+                false,
+            )
+            .await?;
+        Ok(matches!(
+            rows.first().and_then(|row| row.first()),
+            Some(FalkorValue::Bool(true))
+        ))
+    }
+
+    async fn resume_parked_ingest_effects(&self, build: &str) -> Result<u32, StorageError> {
+        let marker = self
+            .run_template(
+                "ingest_effect_resume_build_read",
+                &serde_json::json!({}),
+                true,
+            )
+            .await?;
+        if matches!(
+            marker.first().and_then(|row| row.first()),
+            Some(FalkorValue::String(last)) if last.as_str() == build
+        ) {
+            return Ok(0);
+        }
+        let rows = self
+            .run_template(
+                "ingest_effect_resume_parked",
+                &serde_json::json!({ "max_attempts": crate::MAX_INGEST_EFFECT_ATTEMPTS }),
+                false,
+            )
+            .await?;
+        let resumed = match rows.first().and_then(|row| row.first()) {
+            Some(FalkorValue::I64(count)) if *count >= 0 => *count as u32,
+            _ => {
+                return Err(StorageError::CorruptMetadata {
+                    key: "ingest_effect_resume",
+                    detail: "the resume counter is not a non-negative integer".into(),
+                });
+            }
+        };
+        self.run_template(
+            "ingest_effect_resume_build_write",
+            &serde_json::json!({ "build": build }),
+            false,
+        )
+        .await?;
+        Ok(resumed)
+    }
+
+    async fn ingest_effect_backlog(&self) -> Result<crate::IngestEffectBacklog, StorageError> {
+        let rows = self
+            .run_template(
+                "ingest_effect_backlog",
+                &serde_json::json!({ "max_attempts": crate::MAX_INGEST_EFFECT_ATTEMPTS }),
+                true,
+            )
+            .await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| StorageError::Backend("ingest effect backlog returned no row".into()))?;
+        let count = |index: usize| match row.get(index) {
+            Some(FalkorValue::I64(count)) if *count >= 0 => Ok(*count as u64),
+            _ => Err(StorageError::CorruptMetadata {
+                key: "ingest_effect_backlog",
+                detail: "a backlog count is not a non-negative integer".into(),
+            }),
+        };
+        Ok(crate::IngestEffectBacklog {
+            pending: count(0)?,
+            parked: count(1)?,
+        })
     }
 
     async fn delete_memory(&self, id: &MemoryId) -> Result<CommitRecord, StorageError> {
@@ -4664,6 +4787,88 @@ mod fingerprint_decode_tests {
 #[cfg(test)]
 mod row_decode_tests {
     use super::*;
+
+    fn edge_with(properties: &[(&str, FalkorValue)]) -> FalkorValue {
+        FalkorValue::Edge(falkordb::Edge {
+            entity_id: 0,
+            relationship_type: "InSession".into(),
+            src_node_id: 0,
+            dst_node_id: 0,
+            properties: properties
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone()))
+                .collect(),
+        })
+    }
+
+    /// A canonical relationship row exactly as the owner's graph holds it:
+    /// every other fixture in this module is a mutation of it.
+    const SHIFTED_ROW_JSON: &str = r#"{"bidirectional":false,"description":null,"from":[1,160,234,208,137,24,120,0,184,56,246,69,80,250,231,50],"id":[18,203,154,169,49,223,22,32,78,230,142,100,137,207,112,211],"invalidated_by":null,"kind":2147483674,"lsn":{"space":"Backend","value":42},"properties":{"confidence":0.5,"context":null,"counter_evidence_count":0,"evidence_count":1,"last_validated":"2026-09-29T01:38:50.292557Z","strength":0.6000000238418579,"success_rate":null,"validation_count":0},"provenance":{"Derived":{"evidence":[],"rule_id":"D6"}},"recorded_at":"2026-09-29T01:38:50.292557Z","to":[1,160,234,208,137,27,124,193,157,19,149,12,93,108,92,123],"valid_from":"2026-09-29T01:38:50.292557Z","valid_until":null,"visibility":"Project"}"#;
+    const SHIFTED_ROW_ID: &str = "12cb9aa931df16204ee68e6489cf70d3";
+    const SHIFTED_ROW_TIME: &str = "2026-09-29T01:38:50.292557+00:00";
+
+    #[test]
+    fn shifted_pre_canonical_relationship_rows_are_adopted_and_other_gaps_name_the_row() {
+        let expected: serde_json::Value = serde_json::from_str(SHIFTED_ROW_JSON).unwrap();
+        let decoded_json = |edge: &FalkorValue| {
+            serde_json::to_value(relationship_from_value(edge).expect("decodes")).unwrap()
+        };
+
+        let canonical = edge_with(&[
+            ("id", FalkorValue::String(SHIFTED_ROW_ID.into())),
+            ("lsn", FalkorValue::I64(42)),
+            ("props_json", FalkorValue::String(SHIFTED_ROW_JSON.into())),
+        ]);
+        assert_eq!(decoded_json(&canonical), expected);
+
+        // The 2026-09-29 writer: every value one column to the right, the
+        // row's JSON under `lsn`, no `props_json` at all.
+        let shifted = edge_with(&[
+            ("id", FalkorValue::String(SHIFTED_ROW_ID.into())),
+            ("batch_id", FalkorValue::String("RelatedTo".into())),
+            ("valid_from", FalkorValue::I64(1)),
+            ("valid_until", FalkorValue::String(SHIFTED_ROW_TIME.into())),
+            (
+                "invalidated_by",
+                FalkorValue::String(SHIFTED_ROW_TIME.into()),
+            ),
+            ("lsn", FalkorValue::String(SHIFTED_ROW_JSON.into())),
+            ("team_id", FalkorValue::I64(42)),
+        ]);
+        assert_eq!(decoded_json(&shifted), expected);
+
+        let failure = |properties: &[(&str, FalkorValue)]| {
+            relationship_from_value(&edge_with(properties))
+                .expect_err("must fail closed")
+                .to_string()
+        };
+
+        // A row with no JSON anywhere still fails closed, naming itself.
+        let bare = failure(&[
+            ("id", FalkorValue::String("ab".into())),
+            ("lsn", FalkorValue::I64(7)),
+            ("kind_label", FalkorValue::String("RelatedTo".into())),
+        ]);
+        assert!(
+            bare.contains("relationship edge ab of type InSession is missing props_json")
+                && bare.contains("columns: id, kind_label, lsn"),
+            "{bare}"
+        );
+
+        // JSON that is not a relationship is not adopted.
+        assert!(failure(&[
+            ("id", FalkorValue::String(SHIFTED_ROW_ID.into())),
+            ("lsn", FalkorValue::String("{\"unrelated\":true}".into())),
+        ])
+        .contains("missing props_json"));
+
+        // JSON that belongs to another relationship is not adopted either.
+        assert!(failure(&[
+            ("id", FalkorValue::String("00".repeat(16))),
+            ("lsn", FalkorValue::String(SHIFTED_ROW_JSON.into())),
+        ])
+        .contains("missing props_json"));
+    }
 
     #[test]
     fn batched_memory_decode_propagates_corrupt_rows() {

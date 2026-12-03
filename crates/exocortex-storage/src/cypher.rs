@@ -904,11 +904,12 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
     reg!(Template {
         id: "ingest_effect_claim",
         read_only: false,
-        required_params: &["claim_token", "lease_ms"],
+        required_params: &["claim_token", "lease_ms", "max_attempts"],
         cypher: r#"
             MATCH (d:_IngestBatch)
             WHERE d.state = 'settled' AND d.effect_json IS NOT NULL
               AND d.effect_acknowledged = false
+              AND coalesce(d.effect_attempts, 0) < $max_attempts
             WITH d ORDER BY d.effect_id ASC LIMIT 1
             OPTIONAL MATCH (active:_IngestBatch)
             WHERE active.state = 'settled' AND active.effect_json IS NOT NULL
@@ -1001,6 +1002,74 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
             WHERE d.state = 'settled' AND d.effect_acknowledged = true
             SET d.effect_cleanup_complete = true
             RETURN d.effect_id
+        "#,
+    });
+
+    // D74: a failed delivery releases its claim at once and counts one
+    // attempt; the claim query skips an effect that has failed
+    // MAX_INGEST_EFFECT_ATTEMPTS times, so one undeliverable effect can
+    // never hold every later effect behind it. A new build resumes parked
+    // work (`ingest_effect_resume_parked` under the build marker).
+    reg!(Template {
+        id: "ingest_effect_delivery_failed",
+        read_only: false,
+        required_params: &["effect_id", "claim_token", "error", "max_attempts"],
+        cypher: r#"
+            MATCH (d:_IngestBatch {effect_id: $effect_id})
+            WHERE d.state = 'settled' AND d.effect_acknowledged = false
+              AND d.effect_claim_token = $claim_token
+            SET d.effect_attempts = coalesce(d.effect_attempts, 0) + 1,
+                d.effect_last_error = $error
+            REMOVE d.effect_claim_token, d.effect_claim_until_ms
+            RETURN coalesce(d.effect_attempts, 0) >= $max_attempts AS parked
+        "#,
+    });
+
+    reg!(Template {
+        id: "ingest_effect_resume_parked",
+        read_only: false,
+        required_params: &["max_attempts"],
+        cypher: r#"
+            MATCH (d:_IngestBatch)
+            WHERE d.state = 'settled' AND d.effect_acknowledged = false
+              AND coalesce(d.effect_attempts, 0) >= $max_attempts
+            SET d.effect_attempts = 0
+            RETURN count(d) AS resumed
+        "#,
+    });
+
+    reg!(Template {
+        id: "ingest_effect_resume_build_read",
+        read_only: true,
+        required_params: &[],
+        cypher: r#"
+            MATCH (m:_ExocortexMeta {key: 'ingest_effect_resume_build'})
+            RETURN m.value LIMIT 1
+        "#,
+    });
+
+    reg!(Template {
+        id: "ingest_effect_resume_build_write",
+        read_only: false,
+        required_params: &["build"],
+        cypher: r#"
+            MERGE (m:_ExocortexMeta {key: 'ingest_effect_resume_build'})
+            SET m.value = $build
+            RETURN m.value
+        "#,
+    });
+
+    reg!(Template {
+        id: "ingest_effect_backlog",
+        read_only: true,
+        required_params: &["max_attempts"],
+        cypher: r#"
+            MATCH (d:_IngestBatch)
+            WHERE d.state = 'settled' AND d.effect_json IS NOT NULL
+              AND d.effect_acknowledged = false
+            RETURN count(d) AS pending,
+                   coalesce(sum(CASE WHEN coalesce(d.effect_attempts, 0) >= $max_attempts
+                                     THEN 1 ELSE 0 END), 0) AS parked
         "#,
     });
 
@@ -1637,6 +1706,28 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
             WITH memory_count, memory_history_count, relationship_history_count
             OPTIONAL MATCH (owner:_ExocortexMeta {key: 'schema_migration_owner'}) DELETE owner
             RETURN memory_count, memory_history_count, relationship_history_count
+        "#,
+    });
+
+    // D74 integration-only fixture: rewrite one canonical relationship row
+    // into the positionally shifted shape a 2026-09-29 writer left behind
+    // (every value one column to the right, the row's JSON under `lsn`, no
+    // `props_json`), so the read path's adoption is proven on real edges.
+    #[cfg(feature = "integration")]
+    reg!(Template {
+        id: "integration_shift_relationship_row",
+        read_only: false,
+        required_params: &["rel_id"],
+        cypher: r#"
+            MATCH ()-[r]->() WHERE r.id = $rel_id
+            WITH r, r.kind_label AS kind_label, r.visibility AS visibility,
+                 r.recorded_at AS recorded_at, r.valid_from AS valid_from,
+                 r.props_json AS props_json, r.lsn AS lsn
+            SET r.batch_id = kind_label, r.valid_from = visibility,
+                r.valid_until = recorded_at, r.invalidated_by = valid_from,
+                r.lsn = props_json, r.team_id = lsn
+            REMOVE r.kind_label, r.visibility, r.recorded_at, r.props_json
+            RETURN r.id
         "#,
     });
 
