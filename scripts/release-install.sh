@@ -2,6 +2,10 @@
 # Exocortex installer uploaded by the Release workflow.
 set -eu
 
+# D81: one list for the set the installer swaps as a unit. The installer
+# refuses an archive that lacks any of them: the command-line client is the
+# fallback the instruction block teaches for a dead MCP session.
+bins="exocortex exocortex-mcp-client exocortex-cli exocortex-node exocortex-worker"
 repo="memory-graph/exocortex"
 tag="${INSTALL_VERSION:-latest}"
 if [ "${EXOCORTEX_RELEASE_BASE_URL+x}" = x ]; then
@@ -30,7 +34,7 @@ model_published=0
 runtime_published=0
 rollback_install() {
   [ "$committing" -eq 1 ] && [ "$committed" -eq 0 ] || return 0
-  for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+  for bin in $bins; do
     old="$dest/.$bin.old.$$"
     case " $published_bins " in
       *" $bin "*)
@@ -78,6 +82,7 @@ fi
 tar -xzf "$tmp/$archive" -C "$tmp"
 src="$(find "$tmp" -maxdepth 2 -name exocortex-mcp-client -exec dirname {} \; | head -1)"
 [ -n "$src" ] || { echo "install refused: archive has no client binary" >&2; exit 1; }
+[ -f "$src/exocortex-cli" ] || { echo "install refused: archive has no command-line client" >&2; exit 1; }
 [ -d "$src/models" ] || { echo "install refused: archive has no embedding model sidecar" >&2; exit 1; }
 model_count=0
 for model in "$src"/models/*; do
@@ -118,7 +123,7 @@ if [ "$runtime_supported" -eq 1 ]; then
     exit 1
   }
 fi
-for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+for bin in $bins; do
   staged_bin="$dest/.$bin.new.$$"
   install -m 0755 "$src/$bin" "$staged_bin" 2>/dev/null || {
     cp "$src/$bin" "$staged_bin"
@@ -137,7 +142,7 @@ fi
 if [ "$runtime_supported" -eq 1 ] && [ -e "$runtime_dest" ]; then
   mv "$runtime_dest" "$previous_runtime"
 fi
-for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+for bin in $bins; do
   [ ! -e "$dest/$bin" ] || mv "$dest/$bin" "$dest/.$bin.old.$$"
 done
 mv "$staged_model" "$model_dest/$model_name"
@@ -146,7 +151,7 @@ if [ "$runtime_supported" -eq 1 ]; then
   mv "$staged_runtime" "$runtime_dest"
   runtime_published=1
 fi
-for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+for bin in $bins; do
   mv "$dest/.$bin.new.$$" "$dest/$bin"
   published_bins="$published_bins $bin"
 done
@@ -159,7 +164,7 @@ rm -rf "$previous_model"
 if [ "$runtime_supported" -eq 1 ]; then
   rm -rf "$previous_runtime"
 fi
-for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+for bin in $bins; do
   rm -f "$dest/.$bin.old.$$"
 done
 # The config skill rides outside the transactional set: an inert

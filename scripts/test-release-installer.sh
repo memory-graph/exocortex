@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+# D81: the transactional set, mirrored from scripts/release-install.sh.
+bins="exocortex exocortex-mcp-client exocortex-cli exocortex-node exocortex-worker"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 # D48: sandbox the Claude Code skill path for every leg — a bare default
@@ -32,7 +34,7 @@ if [ "$runtime_supported" -eq 1 ]; then
   printf 'module fixture\n' > "$payload/standalone-runtime/falkordb.so"
   printf 'runtime manifest fixture\n' > "$payload/standalone-runtime/RUNTIME-MANIFEST.txt"
 fi
-for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+for bin in $bins; do
   printf '#!/bin/sh\nexit 0\n' > "$payload/$bin"
   chmod +x "$payload/$bin"
 done
@@ -117,6 +119,8 @@ EXOCORTEX_CLAUDE_HOME="$tmp/home-with-claude/.claude" \
 CARGO_HOME="$tmp/cargo" \
 sh scripts/release-install.sh >/dev/null
 test -x "$tmp/cargo/bin/exocortex-node"
+# D81: the command-line client is part of the install, not an optional extra.
+test -x "$tmp/cargo/bin/exocortex-cli"
 test "$(cat "$tmp/cargo/share/exocortex/models/$model_dir/model.marker")" = "sidecar fixture"
 test "$(cat "$tmp/skills/exocortex-config/SKILL.md")" = "skill fixture"
 # D48: Claude Code's skill dir is seeded via symlink when ~/.claude
@@ -162,7 +166,7 @@ test "$(cat "$tmp/cargo/share/exocortex/models/$model_dir/model.marker")" = "sid
 test "$(cat "$tmp/skills/exocortex-config/SKILL.md")" = "skill fixture"
 test "$(wc -l < "$mock_log" | tr -d ' ')" -eq 4
 
-for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+for bin in $bins; do
   printf '#!/bin/sh\nprintf "old-%s\\n" "$0"\n' > "$tmp/cargo/bin/$bin"
   chmod +x "$tmp/cargo/bin/$bin"
 done
@@ -187,7 +191,7 @@ test "$(cat "$tmp/cargo/share/exocortex/models/$model_dir/model.marker")" = "old
 if [ "$runtime_supported" -eq 1 ]; then
   test "$(cat "$tmp/cargo/share/exocortex/standalone/falkordb.so")" = "old-runtime"
 fi
-for bin in exocortex exocortex-mcp-client exocortex-node exocortex-worker; do
+for bin in $bins; do
   grep -q 'old-' "$tmp/cargo/bin/$bin"
 done
 
@@ -228,4 +232,31 @@ if INSTALL_VERSION="$tag" \
 fi
 test ! -e "$tmp/cargo-noskill/bin/exocortex-node"
 test ! -e "$tmp/skills-noskill/exocortex-config/SKILL.md"
-echo "release-installer ok: fixed HTTPS origin, failure-atomic install, tamper refusal, and skill fail-closed"
+
+# D81: an archive without the command-line client is refused, and nothing
+# is installed. The README and the instruction block send agents to
+# exocortex-cli when the MCP tools are absent, so an install that cannot
+# deliver it must not look complete.
+mkdir -p "$payload/skills/exocortex-config"
+printf 'skill fixture\n' > "$payload/skills/exocortex-config/SKILL.md"
+rm "$payload/exocortex-cli"
+tar -czf "$release/$archive" -C "$tmp/payload" "exocortex-${tag#v}-$artifact_target"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$release" && sha256sum "$archive" > "$archive.sha256")
+else
+  (cd "$release" && shasum -a 256 "$archive" > "$archive.sha256")
+fi
+if INSTALL_VERSION="$tag" \
+   PATH="$tmp/mock-bin:$PATH" \
+   MOCK_RELEASE_ROOT="$release" \
+   MOCK_CURL_LOG="$mock_log" \
+   EXOCORTEX_SKILL_DEST="$tmp/skills-nocli/exocortex-config" \
+   CARGO_HOME="$tmp/cargo-nocli" \
+   sh scripts/release-install.sh >/dev/null 2>&1; then
+  echo "installer accepted an archive with no command-line client" >&2
+  exit 1
+fi
+test ! -e "$tmp/cargo-nocli/bin/exocortex-node"
+test ! -e "$tmp/cargo-nocli/bin/exocortex-mcp-client"
+test ! -e "$tmp/skills-nocli/exocortex-config/SKILL.md"
+echo "release-installer ok: fixed HTTPS origin, failure-atomic install, tamper refusal, and skill and command-line-client fail-closed"

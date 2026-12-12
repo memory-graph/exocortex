@@ -11,7 +11,9 @@
 # Targets are chosen for the MCP-client audience: macOS arm64/x64 and
 # Linux x64 (glibc, static-ish via the release profile). The exocortex-node
 # and exocortex-worker binaries ship alongside exocortex-mcp-client so
-# team/backend mode installs the same way.
+# team/backend mode installs the same way. exocortex-cli ships too (D81):
+# the README and the instruction block send agents to it when the MCP tools
+# are absent, and the installer refuses an archive without it.
 
 name: Release
 
@@ -125,7 +127,7 @@ jobs:
           TAG="${GITHUB_REF_NAME#v}"
           DIST="exocortex-$TAG-${{ matrix.target }}"
           mkdir -p "dist/$DIST"
-          for bin in exocortex-mcp-client exocortex-node exocortex-worker; do
+          for bin in exocortex-mcp-client exocortex-cli exocortex-node exocortex-worker; do
             cp "target/${{ matrix.target }}/release/$bin" "dist/$DIST/"
           done
           if [ "${{ matrix.standalone }}" = true ]; then
@@ -166,6 +168,7 @@ jobs:
           Binaries:
             exocortex             one entrypoint (supported modes below)
             exocortex-mcp-client  MCP client (offline buffer or external backend)
+            exocortex-cli         command line (search, get, related, chain, add)
             exocortex-node        backend node (team/org mode)
             exocortex-worker      adapter host (external sources)
 
