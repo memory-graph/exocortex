@@ -113,7 +113,8 @@ abandoned by the client while the server commits it, on every
 platform) to take upstream first, with a fork only if upstream stalls,
 and that stays the owner's rule-9 call (D58's last note). **(4) The
 darwin trap goes upstream** with the synthetic repro, which needs no
-graph data (D75's last note). Nothing has started: D82 is still
+graph data (D75's last note). Status comments were posted on GitHub
+#14 and #12; both stay open. Nothing has started: D82 is still
 Proposed and waits on the owner's go. STATE is unchanged from the entry
 below.
 
