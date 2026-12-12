@@ -1,7 +1,7 @@
 {
   "info": {
     "title": "exocortex",
-    "version": "0.5.6"
+    "version": "0.5.7"
   },
   "openapi": "3.1.0",
   "paths": {
