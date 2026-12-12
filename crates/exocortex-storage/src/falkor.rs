@@ -470,6 +470,48 @@ fn hex_digest(bytes: &[u8; 32]) -> String {
     out
 }
 
+/// D82: admit one compound batch by row count before an LSN is spent on it.
+/// `writer` names the calling path in the log. An oversized batch is refused;
+/// a merely large one is sent with a warning, because the ingest ceilings
+/// fit under the hard bound and a batch past the client-safe bound fails at
+/// the caller rather than killing the store.
+fn admit_compound_batch(
+    writer: &str,
+    memories: usize,
+    relationships: usize,
+) -> Result<(), StorageError> {
+    let rows = memories + relationships;
+    if rows > MAX_COMPOUND_BATCH_ROWS {
+        tracing::error!(
+            writer,
+            memories,
+            relationships,
+            max = MAX_COMPOUND_BATCH_ROWS,
+            "compound batch refused: it exceeds the store-safe row bound; commit in smaller batches"
+        );
+        return Err(StorageError::BatchTooLarge {
+            rows,
+            max: MAX_COMPOUND_BATCH_ROWS,
+        });
+    }
+    if rows > CLIENT_SAFE_BATCH_ROWS {
+        tracing::warn!(
+            writer,
+            memories,
+            relationships,
+            "compound batch is past the client-safe row bound and may outlive the client's response ceiling"
+        );
+    }
+    Ok(())
+}
+
+/// D82: name a compound batch's size before it is sent, so a store death or
+/// a client timeout can be read against a captured part count instead of a
+/// reconstructed one.
+fn log_compound_batch(writer: &str, parts: usize, bytes: usize) {
+    tracing::debug!(writer, parts, bytes, "compound batch");
+}
+
 /// R-T11 (audit ST3): v1 read paths treat `Public` as `Org`, so an
 /// Org-or-wider caller fetches at the widest internal ceiling; narrower
 /// callers fetch at their own scope.
@@ -1820,6 +1862,7 @@ impl FalkorStorage {
         let body = bodies.join("\nWITH 1 AS __atomic_step\n");
         let text =
             format!("CYPHER {prefix} WITH 1 AS __atomic_step\n{body}\nRETURN 1 AS committed");
+        log_compound_batch("atomic_parts", parts.len(), text.len());
         let mut graph = self.client.select_graph(self.graph.clone());
         let result = graph
             .query(text.as_str())
@@ -1974,6 +2017,8 @@ impl FalkorStorage {
         let all_rels = self.expand_relationships(rs);
 
         let total = ms.len() + all_rels.len();
+        // D82: refuse an oversized batch before an LSN is spent on it.
+        admit_compound_batch("upsert_batch", ms.len(), all_rels.len())?;
         let block = self.next_lsn_block(total).await?;
         let now = Utc::now();
 
@@ -2160,6 +2205,7 @@ impl FalkorStorage {
             .join(" ");
         let body = bodies.join("\nWITH 1 AS __batch_step\n");
         let text = format!("CYPHER {prefix} WITH 1 AS __batch_step\n{body}\nRETURN 1 AS committed");
+        log_compound_batch("upsert_batch", parts.len(), text.len());
         let mut graph = self.client.select_graph(self.graph.clone());
         let result = graph
             .query(text.as_str())
@@ -2209,6 +2255,11 @@ impl FalkorStorage {
     ) -> Result<IngestCommitOutcome, StorageError> {
         let all_relationships = self.expand_relationships(relationships);
         let total = memories.len() + all_relationships.len();
+        admit_compound_batch(
+            "commit_ingest_batch",
+            memories.len(),
+            all_relationships.len(),
+        )?;
         let block = self.next_lsn_block(total).await?;
         let assigned_lsn = if total == 0 { 0 } else { block.end - 1 };
         let settled = SettledIngestBatch {
@@ -4981,6 +5032,39 @@ mod row_decode_tests {
         assert_eq!(
             decode_stream_lsn(&[FalkorValue::None, FalkorValue::I64(8)], 7, "memory").unwrap(),
             8
+        );
+    }
+}
+
+#[cfg(test)]
+mod compound_batch_tests {
+    use super::*;
+
+    /// D82: the widest commit the ingest ceilings can produce (256 memories,
+    /// 64 edges and their inverse companions) must stay under the hard
+    /// bound, a batch past the client-safe bound is admitted, and the first
+    /// row over the hard bound is refused with the counts the caller needs.
+    #[test]
+    fn compound_batch_bound_refuses_only_what_no_ceiling_can_reach() {
+        let widest_ingest_commit = exocortex_wire::limits::MAX_MEMORIES_PER_BATCH
+            + 2 * exocortex_wire::limits::MAX_EDGES_PER_BATCH;
+        assert!(
+            widest_ingest_commit <= MAX_COMPOUND_BATCH_ROWS,
+            "a legal ingest commit would be refused"
+        );
+        assert!(admit_compound_batch("test", CLIENT_SAFE_BATCH_ROWS, 0).is_ok());
+        let large = MAX_COMPOUND_BATCH_ROWS
+            .checked_sub(CLIENT_SAFE_BATCH_ROWS)
+            .expect("the client-safe bound sits under the hard bound");
+        assert!(admit_compound_batch("test", large, CLIENT_SAFE_BATCH_ROWS).is_ok());
+
+        let (rows, max) = match admit_compound_batch("test", 7, MAX_COMPOUND_BATCH_ROWS - 6) {
+            Err(StorageError::BatchTooLarge { rows, max }) => (rows, max),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert_eq!(
+            (rows, max),
+            (MAX_COMPOUND_BATCH_ROWS + 1, MAX_COMPOUND_BATCH_ROWS)
         );
     }
 }

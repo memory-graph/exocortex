@@ -30,7 +30,7 @@ pub use types::{
     IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta, Invalidation,
     LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, ResultSet, SettledIngestBatch,
     StorageBackendId, StorageCapabilities, TraversalSpec, VisibilityContext,
-    MAX_INGEST_EFFECT_ATTEMPTS,
+    CLIENT_SAFE_BATCH_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS,
 };
 
 /// Result alias for storage operations (§6.1).

@@ -18,7 +18,8 @@ use exocortex_storage::{
     AuditEvent, CypherQuery, DiscoveryAcceptance, DiscoveryProposal, DiscoveryRecord, FalkorConfig,
     FalkorStorage, IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta,
     Invalidation, LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, Storage,
-    StorageError, TraversalSpec, VisibilityContext, MAX_INGEST_EFFECT_ATTEMPTS,
+    StorageError, TraversalSpec, VisibilityContext, MAX_COMPOUND_BATCH_ROWS,
+    MAX_INGEST_EFFECT_ATTEMPTS,
 };
 use futures::StreamExt;
 use std::sync::Arc;
@@ -3564,3 +3565,100 @@ itest!(count_state_stays_sublinear_under_thousands_of_assertions, {
          falkordb client's 500ms response timeout (D56)"
     );
 });
+
+/// A relationship row with a caller-chosen identity, for batches whose
+/// rows must not collapse onto one derived id.
+fn numbered_rel(
+    from: MemoryId,
+    to: MemoryId,
+    kind: exocortex_kernel::RelKindId,
+    index: usize,
+) -> Relationship {
+    let mut row = rel(from, to, kind.0);
+    let mut id = [0xD8u8; 16];
+    id[14] = u8::try_from(index >> 8).expect("index fits two bytes");
+    id[15] = u8::try_from(index & 0xff).expect("low byte fits");
+    row.id = RelationshipId(id);
+    row
+}
+
+itest!(
+    oversized_compound_batches_are_refused_before_any_row_commits,
+    {
+        // D82: one compound query grows faster than its row count and a large
+        // enough batch kills the store (the reasoning write-back's 9,998-row
+        // batch crash-looped the owner's). The seam refuses a batch over
+        // MAX_COMPOUND_BATCH_ROWS before an LSN is spent or a byte is sent, on
+        // the plain, idempotent and ingest commit paths alike, and leaves an
+        // idempotent operation key unused so a chunked retry can claim it.
+        let s = connect("oversized-batch").await;
+        let kind = ontology().kind_id("RelatedTo").expect("pack kind");
+        let from = mem("oversized-from", 3, Visibility::Org);
+        let to = mem("oversized-to", 3, Visibility::Org);
+        s.upsert_batch(&[from.clone(), to.clone()], &[])
+            .await
+            .expect("seed endpoints");
+        let rows = |count: usize| -> Vec<Relationship> {
+            (0..count)
+                .map(|index| numbered_rel(from.id, to.id, kind, index))
+                .collect()
+        };
+        let ids = |count: usize| -> Vec<RelationshipId> {
+            rows(count).into_iter().map(|row| row.id).collect()
+        };
+
+        let oversized = MAX_COMPOUND_BATCH_ROWS + 1;
+        assert!(matches!(
+            s.upsert_batch(&[], &rows(oversized)).await,
+            Err(StorageError::BatchTooLarge { rows, max })
+                if rows == oversized && max == MAX_COMPOUND_BATCH_ROWS
+        ));
+        assert!(
+            s.get_relationships(&ids(oversized))
+                .await
+                .expect("read back")
+                .is_empty(),
+            "a refused batch must not reach the store"
+        );
+
+        assert!(matches!(
+            s.upsert_batch_once("reasoning:oversized", &[], &rows(oversized))
+                .await,
+            Err(StorageError::BatchTooLarge { .. })
+        ));
+        assert!(s
+            .upsert_batch_once("reasoning:oversized", &[], &rows(3))
+            .await
+            .expect("the refused key is still unused, so the chunked retry commits"));
+        assert_eq!(
+            s.get_relationships(&ids(3)).await.expect("read back").len(),
+            3
+        );
+        assert!(!s
+            .upsert_batch_once("reasoning:oversized", &[], &rows(3))
+            .await
+            .expect("the replay of an applied chunk is a no-op"));
+
+        let key = IngestBatchKey {
+            org_id: "test-org".into(),
+            producer_id: "producer".into(),
+            batch_id: format!("oversized-{}", graph_suffix()).into(),
+        };
+        let memories: Vec<Memory> = (0..MAX_COMPOUND_BATCH_ROWS / 2 + 1)
+            .map(|index| mem(&format!("oversized-{index}"), 3, Visibility::Org))
+            .collect();
+        let edges = rows(MAX_COMPOUND_BATCH_ROWS / 2);
+        let offered = (memories.len() + edges.len()) as u32;
+        assert!(matches!(
+            s.commit_ingest_batch(&key, &memories, &edges, offered)
+                .await,
+            Err(StorageError::BatchTooLarge { .. })
+        ));
+        assert!(matches!(
+            s.commit_ingest_batch(&key, &memories[..2], &[], 2)
+                .await
+                .expect("a legal batch still claims the key"),
+            IngestCommitOutcome::Committed { .. }
+        ));
+    }
+);

@@ -84,6 +84,27 @@ pub struct ClaimedPostIngestEffect {
 /// when a different build starts, so a shipped fix heals it.
 pub const MAX_INGEST_EFFECT_ATTEMPTS: i64 = 5;
 
+/// D82: row count past which one compound batch can no longer be trusted to
+/// commit inside the falkordb client's 500 ms response ceiling (D58). The
+/// cost of a compound query grows faster than its row count: on FalkorDB
+/// 4.18.11 over the personal graph, 200 relationship bodies took 0.39-0.47 s
+/// and 400 took 1.26-1.43 s on Linux, and 500 took 0.56 s on the bundled
+/// darwin runtime. Batches past this bound are counted and logged before
+/// they are sent; they are not refused, because the ingest ceilings
+/// (`MAX_MEMORIES_PER_BATCH` plus its edge allowance) fit under the hard
+/// bound below and must keep working.
+pub const CLIENT_SAFE_BATCH_ROWS: usize = 256;
+
+/// D82: the largest compound batch the Falkor adapter will send at all.
+/// Past the client-safe bound a batch merely fails at the caller; past this
+/// one it cannot commit under the ceiling on any platform measured, and on
+/// the bundled darwin runtime bodies in this band kill the store (500
+/// bodies survived, 750 and 2000 raised SIGILL). The reasoning write-back's
+/// 9,998-row batch, which crash-looped the owner's store, is the motivating
+/// caller; it now chunks (D82), and this bound refuses whatever still
+/// arrives oversized.
+pub const MAX_COMPOUND_BATCH_ROWS: usize = 512;
+
 /// Unacknowledged post-ingest effects, split into claimable and parked.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IngestEffectBacklog {
