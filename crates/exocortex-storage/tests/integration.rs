@@ -3582,6 +3582,17 @@ fn numbered_rel(
     row
 }
 
+/// A graph name no earlier run can have used. The suite's usual pid-based
+/// suffix repeats across container runs, and a shared live store keeps the
+/// graphs those runs left behind.
+fn fresh_graph(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_nanos();
+    format!("exocortex_test_{tag}_{}_{}", graph_suffix(), nanos)
+}
+
 itest!(
     oversized_compound_batches_are_refused_before_any_row_commits,
     {
@@ -3591,7 +3602,7 @@ itest!(
         // MAX_COMPOUND_BATCH_ROWS before an LSN is spent or a byte is sent, on
         // the plain, idempotent and ingest commit paths alike, and leaves an
         // idempotent operation key unused so a chunked retry can claim it.
-        let s = connect("oversized-batch").await;
+        let s = connect_graph("oversized-batch", fresh_graph("oversized")).await;
         let kind = ontology().kind_id("RelatedTo").expect("pack kind");
         let from = mem("oversized-from", 3, Visibility::Org);
         let to = mem("oversized-to", 3, Visibility::Org);
@@ -3662,3 +3673,38 @@ itest!(
         ));
     }
 );
+
+async fn indexed_labels(s: &FalkorStorage) -> Vec<serde_json::Value> {
+    s.query_cypher(&CypherQuery {
+        template_id: "integration_indexed_labels",
+        params: serde_json::json!({}),
+        read_only: true,
+        deadline: Utc::now() + Duration::seconds(5),
+    })
+    .await
+    .expect("list the graph's indexes")
+    .rows
+}
+
+itest!(connect_ensures_the_relationship_assertion_id_index_once, {
+    // D82: the batch relationship body looks its assertion up by id once per
+    // row; without an index that is a scan of every assertion in the graph
+    // for every row (measured over the real graph: a 100-body batch took
+    // 162 ms without the index and 135 ms with it). Connect creates the
+    // index, and a reconnect finds it in place instead of failing.
+    let graph = fresh_graph("assertion_index");
+    let expected = serde_json::json!(["_RelationshipAssertion", ["id"]]);
+    let first = connect_graph("assertion-index-a", graph.clone()).await;
+    let listed = indexed_labels(&first).await;
+    assert!(
+        listed.contains(&expected),
+        "the assertion id index is missing after connect: {listed:?}"
+    );
+    let second = connect_graph("assertion-index-b", graph).await;
+    let listed = indexed_labels(&second).await;
+    assert_eq!(
+        listed.iter().filter(|row| *row == &expected).count(),
+        1,
+        "a reconnect must find the index, not add a second one: {listed:?}"
+    );
+});

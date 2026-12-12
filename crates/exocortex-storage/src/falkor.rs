@@ -621,6 +621,7 @@ impl FalkorStorage {
         this.ensure_memory_attribute_index().await?;
         this.ensure_memory_type_id_index().await?;
         this.ensure_dreams_cycle_success_index().await?;
+        this.ensure_relationship_assertion_id_index().await?;
         Ok(this)
     }
 
@@ -990,20 +991,26 @@ impl FalkorStorage {
         }
     }
 
-    async fn ensure_memory_attribute_index(&self) -> Result<(), StorageError> {
+    /// Create one connect-time index. A restarted node finds the index it
+    /// created last time, which FalkorDB reports as "already indexed".
+    async fn ensure_index(&self, template_id: &str) -> Result<(), StorageError> {
         match self
-            .run_template(
-                "create_memory_attribute_key_index",
-                &serde_json::json!({}),
-                false,
-            )
+            .run_template(template_id, &serde_json::json!({}), false)
             .await
         {
-            Ok(_) => {}
+            Ok(_) => Ok(()),
             Err(StorageError::Backend(detail))
-                if detail.contains("already indexed") || detail.contains("already exists") => {}
-            Err(error) => return Err(error),
+                if detail.contains("already indexed") || detail.contains("already exists") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
+    }
+
+    async fn ensure_memory_attribute_index(&self) -> Result<(), StorageError> {
+        self.ensure_index("create_memory_attribute_key_index")
+            .await?;
         self.run_template(
             "repair_memory_attribute_index_v1",
             &serde_json::json!({}),
@@ -1013,41 +1020,23 @@ impl FalkorStorage {
         Ok(())
     }
 
-    async fn ensure_dreams_cycle_success_index(&self) -> Result<(), StorageError> {
-        match self
-            .run_template(
-                "create_dreams_cycle_success_index",
-                &serde_json::json!({}),
-                false,
-            )
+    /// D82: the batch relationship body looks its assertion up by id once
+    /// per row. Without this index that lookup scans every assertion in the
+    /// graph for every row of every write batch.
+    async fn ensure_relationship_assertion_id_index(&self) -> Result<(), StorageError> {
+        self.ensure_index("create_relationship_assertion_id_index")
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(StorageError::Backend(detail))
-                if detail.contains("already indexed") || detail.contains("already exists") =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+    }
+
+    async fn ensure_dreams_cycle_success_index(&self) -> Result<(), StorageError> {
+        self.ensure_index("create_dreams_cycle_success_index").await
     }
 
     /// Region working-set queries filter on `memory_type_id` (Dreams runs
     /// them at least twice per fired region); without this index each pass
     /// is a full label scan over the org.
     async fn ensure_memory_type_id_index(&self) -> Result<(), StorageError> {
-        match self
-            .run_template("create_memory_type_id_index", &serde_json::json!({}), false)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(StorageError::Backend(detail))
-                if detail.contains("already indexed") || detail.contains("already exists") =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        self.ensure_index("create_memory_type_id_index").await
     }
 
     /// Adopt only the unambiguous pre-v1 shape: a current row whose exact LSN

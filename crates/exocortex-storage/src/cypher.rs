@@ -1145,6 +1145,15 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         cypher: "CREATE INDEX FOR (m:Memory) ON (m.memory_type_id)",
     });
 
+    // D82: the batch relationship body looks its assertion up by id once per
+    // row; without this index that is a scan of every assertion in the graph.
+    reg!(Template {
+        id: "create_relationship_assertion_id_index",
+        read_only: false,
+        required_params: &[],
+        cypher: "CREATE INDEX FOR (h:_RelationshipAssertion) ON (h.id)",
+    });
+
     reg!(Template {
         id: "repair_memory_attribute_index_v1",
         read_only: false,
@@ -2235,6 +2244,17 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND closed.lsn >= $lsn_end
             RETURN old_memories, old_relationships, old_journals,
                    count(closed) AS successor_closed_memories
+        "#,
+    });
+
+    #[cfg(feature = "integration")]
+    reg!(Template {
+        id: "integration_indexed_labels",
+        read_only: true,
+        required_params: &[],
+        cypher: r#"
+            CALL db.indexes() YIELD label, properties
+            RETURN label, properties
         "#,
     });
 
