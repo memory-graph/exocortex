@@ -19,7 +19,7 @@ use exocortex_storage::{
     EffectRetryPolicy, FalkorConfig, FalkorStorage, IngestBatchKey, IngestCommitOutcome,
     IngestEffectBacklog, IngestRegionDelta, Invalidation, LeaseKey, MemoryFilter, OwnerLease,
     PostIngestEffect, RegionKey, Storage, StorageError, TraversalSpec, VisibilityContext,
-    CHUNKED_COMMIT_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS,
+    CHUNKED_COMMIT_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS, MEMORY_ROW_BODIES,
 };
 use futures::StreamExt;
 use std::sync::Arc;
@@ -3880,7 +3880,7 @@ itest!(
                 .unwrap()
                 .expect("a claimable effect");
             let parked = store
-                .fail_ingest_effect("0000-poison", "worker", "boom", &spaced)
+                .fail_ingest_effect(claimed.effect.effect_id.as_str(), "worker", "boom", &spaced)
                 .await
                 .unwrap();
             assert_eq!(parked, attempt == MAX_INGEST_EFFECT_ATTEMPTS);
@@ -3922,3 +3922,98 @@ itest!(
         );
     }
 );
+
+/// A memory row shaped like the ones on the owner's graph: a summary,
+/// three tags and a 384-dimension vector, about eight attributes in all.
+fn embedded_mem(title: &str) -> Memory {
+    let mut row = mem(title, 3, Visibility::Org);
+    row.summary = Some(format!("summary of {title}").into());
+    row.tags = smallvec::smallvec!["tag-a".into(), "tag-b".into(), "tag-c".into()];
+    stamp(&mut row, 0.5);
+    row
+}
+
+fn stamp(row: &mut Memory, value: f32) {
+    row.embedding = Some(exocortex_kernel::Embedding {
+        model: exocortex_kernel::EmbeddingModel {
+            name: "bge-small".into(),
+            version: "v1".into(),
+        },
+        vector: vec![value; 384],
+    });
+}
+
+// D83: the timing bound at the seam for memory rows, in the D56 style. A
+// reindex commits its changed rows in pieces of CHUNKED_COMMIT_ROWS /
+// MEMORY_ROW_BODIES memory rows, and a piece must stay clear of the
+// falkordb client's 500 ms response ceiling. Re-writing existing rows on a
+// copy of the owner's graph (1,483 memories averaging 7.75 attributes) cost
+// 324 ms at 100 rows and 1,321 ms at 256, so a whole scan chunk failed at
+// its first commit.
+itest!(reindex_sized_memory_pieces_stay_under_the_client_ceiling, {
+    const ROWS: usize = 1_500;
+    const EDGES: usize = 12_000;
+    const PIECE: usize = CHUNKED_COMMIT_ROWS / MEMORY_ROW_BODIES;
+    const BOUND: StdDuration = StdDuration::from_millis(200);
+    let s = connect_graph("chunked-reindex", fresh_graph("chunked_reindex")).await;
+    let rows: Vec<Memory> = (0..ROWS)
+        .map(|index| embedded_mem(&format!("reindex-{index}")))
+        .collect();
+    for chunk in rows.chunks(CHUNKED_COMMIT_ROWS) {
+        s.upsert_batch(chunk, &[]).await.expect("seed memories");
+    }
+    let kind = ontology().kind_id("RelatedTo").expect("pack kind");
+    let edges: Vec<Relationship> = (0..EDGES)
+        .map(|index| {
+            numbered_rel(
+                rows[index % ROWS].id,
+                rows[(index * 7 + 3) % ROWS].id,
+                kind,
+                index,
+            )
+        })
+        .collect();
+    for chunk in edges.chunks(CHUNKED_COMMIT_ROWS) {
+        s.upsert_batch(&[], chunk).await.expect("seed edges");
+    }
+    let audit = AuditEvent {
+        action: "reindex_embeddings".into(),
+        actor: "it".into(),
+        org_id: "test-org".into(),
+        input_digest: [7; 32],
+        output_ids: Default::default(),
+        fingerprint: s.ontology_fingerprint(),
+        lease_epoch: None,
+        recorded_at: Utc::now(),
+    };
+    let mut slowest = StdDuration::ZERO;
+    let mut pieces = 0;
+    for (number, piece) in rows.chunks(PIECE).enumerate() {
+        let mut piece: Vec<Memory> = piece.to_vec();
+        for row in piece.iter_mut() {
+            stamp(row, number as f32 + 0.25);
+        }
+        let started = std::time::Instant::now();
+        s.upsert_batch_audited(&piece, &[], &audit)
+            .await
+            .expect("the piece commits");
+        slowest = slowest.max(started.elapsed());
+        pieces += 1;
+    }
+    assert_eq!(pieces, ROWS.div_ceil(PIECE));
+    assert!(
+            slowest < BOUND,
+            "the slowest piece took {slowest:?}; a reindex-sized memory commit has regressed past the bound (D83)"
+        );
+    eprintln!("reindex-sized memory pieces: {pieces}, slowest {slowest:?}");
+    let last = (pieces - 1) as f32 + 0.25;
+    for (index, expected) in [(0usize, 0.25f32), (ROWS - 1, last)] {
+        let row = s
+            .get_memory(&rows[index].id)
+            .await
+            .expect("read back")
+            .expect("row present");
+        let vector = row.embedding.expect("vector present").vector;
+        assert_eq!(vector.first().copied(), Some(expected), "the piece landed");
+    }
+});

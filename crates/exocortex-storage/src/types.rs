@@ -151,6 +151,14 @@ pub const MAX_COMPOUND_BATCH_ROWS: usize = 512;
 /// 100 and 435 ms for 200). The reasoning write-back commits by it.
 pub const CHUNKED_COMMIT_ROWS: usize = 64;
 
+/// How many store bodies a memory row costs against
+/// [`CHUNKED_COMMIT_ROWS`]: about three times a relationship row on
+/// FalkorDB (a 384-dimension vector and several more properties), so a
+/// writer committing memory rows in chunks fits
+/// `CHUNKED_COMMIT_ROWS / MEMORY_ROW_BODIES` of them in one commit. Dreams
+/// plans its commits by it (D84) and so does the embedding reindex (D83).
+pub const MEMORY_ROW_BODIES: usize = 3;
+
 /// Unacknowledged post-ingest effects, split into claimable and parked.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IngestEffectBacklog {

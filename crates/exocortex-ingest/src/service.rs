@@ -1793,9 +1793,9 @@ impl<S: Storage + 'static> IngestServer<S> {
     /// without vectors after an embedding failure) is committed as a new
     /// assertion carrying the fresh stamp; MCR² rejects mixed revisions
     /// (R-Mcr1), so a swap must reindex before the next Dreams cycle.
-    /// Chunk-committed with one audit event per chunk; idempotent — a
-    /// deterministic model re-embeds to identical vectors and re-runs
-    /// change nothing.
+    /// Committed in pieces that each cost one chunk budget (21 memory
+    /// rows), one audit event per piece; idempotent — a deterministic
+    /// model re-embeds to identical vectors and re-runs change nothing.
     pub async fn reindex_embeddings(&self, actor: &str) -> Result<ReindexReport, String> {
         if self.embedder.is_none() {
             return Err("no embedder configured (R-Lat3); nothing to reindex under".into());
@@ -1847,9 +1847,9 @@ impl<S: Storage + 'static> IngestServer<S> {
         Ok(report)
     }
 
-    /// Re-embed one bounded chunk and commit the changed rows with their
-    /// audit event atomically (the promote_visibility discipline).
-    /// Returns `(reembedded, unchanged, superseded)`.
+    /// Re-embed one bounded chunk and commit the changed rows in pieces
+    /// with their audit event atomically (the promote_visibility
+    /// discipline). Returns `(reembedded, unchanged, superseded)`.
     async fn reindex_chunk(
         &self,
         mut rows: Vec<Memory>,
@@ -1903,34 +1903,46 @@ impl<S: Storage + 'static> IngestServer<S> {
             .clone()
             .or_else(|| self.org_guard.clone())
             .unwrap_or_else(|| "unknown".into());
-        let audit = exocortex_storage::AuditEvent {
-            action: "reindex_embeddings".into(),
-            actor: actor.into(),
-            org_id,
-            input_digest: *blake3::hash(
-                format!(
-                    "{}|{}",
-                    self.embedder
-                        .as_ref()
-                        .map(|embedder| embedder.model_id())
-                        .unwrap_or(""),
-                    self.embedder
-                        .as_ref()
-                        .map(|embedder| embedder.model_version())
-                        .unwrap_or("")
-                )
-                .as_bytes(),
+        let input_digest = *blake3::hash(
+            format!(
+                "{}|{}",
+                self.embedder
+                    .as_ref()
+                    .map(|embedder| embedder.model_id())
+                    .unwrap_or(""),
+                self.embedder
+                    .as_ref()
+                    .map(|embedder| embedder.model_version())
+                    .unwrap_or("")
             )
             .as_bytes(),
-            output_ids: commit.iter().map(|row| row.id.to_hex().into()).collect(),
-            fingerprint: self.storage.ontology_fingerprint(),
-            lease_epoch: None,
-            recorded_at: chrono::Utc::now(),
-        };
-        self.storage
-            .upsert_batch_audited(&commit, &[], &audit)
-            .await
-            .map_err(|error| format!("reindex chunk commit failed: {error}"))?;
+        )
+        .as_bytes();
+        let fingerprint = self.storage.ontology_fingerprint();
+        // D83: a scan chunk is 256 rows, and a commit of that many memory
+        // rows outlives the falkordb client's response ceiling on a real
+        // graph (1.3 s where it was measured), so the client reports a
+        // failure while the store goes on to commit. A memory row costs
+        // about three relationship rows (D84's commit plan weighs it the
+        // same way), so the rows land in pieces of one chunk budget.
+        const PIECE_ROWS: usize =
+            exocortex_storage::CHUNKED_COMMIT_ROWS / exocortex_storage::MEMORY_ROW_BODIES;
+        for piece in commit.chunks(PIECE_ROWS) {
+            let audit = exocortex_storage::AuditEvent {
+                action: "reindex_embeddings".into(),
+                actor: actor.into(),
+                org_id: org_id.clone(),
+                input_digest,
+                output_ids: piece.iter().map(|row| row.id.to_hex().into()).collect(),
+                fingerprint,
+                lease_epoch: None,
+                recorded_at: chrono::Utc::now(),
+            };
+            self.storage
+                .upsert_batch_audited(piece, &[], &audit)
+                .await
+                .map_err(|error| format!("reindex chunk commit failed: {error}"))?;
+        }
         Ok((reembedded, unchanged, superseded))
     }
 

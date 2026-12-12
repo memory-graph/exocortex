@@ -31,7 +31,7 @@ pub use types::{
     IngestRegionDelta, Invalidation, LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect,
     RegionKey, ResultSet, SettledIngestBatch, StorageBackendId, StorageCapabilities, TraversalSpec,
     VisibilityContext, CHUNKED_COMMIT_ROWS, CLIENT_SAFE_BATCH_ROWS, MAX_COMPOUND_BATCH_ROWS,
-    MAX_INGEST_EFFECT_ATTEMPTS,
+    MAX_INGEST_EFFECT_ATTEMPTS, MEMORY_ROW_BODIES,
 };
 
 /// Result alias for storage operations (§6.1).

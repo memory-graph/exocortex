@@ -197,6 +197,58 @@ async fn reindex_restamps_a_swapped_graph_to_one_model() {
         .any(|event| event["action"] == "reindex_embeddings"));
 }
 
+/// D83: a changed scan chunk of 256 memory rows used to go to the store
+/// as one commit, which outlives the falkordb client's response ceiling
+/// on a real graph. The rows now land in pieces that each cost one chunk
+/// budget, one audit event each.
+#[tokio::test]
+async fn reindex_commits_changed_rows_in_bounded_pieces() {
+    const ROWS: usize = 300;
+    let piece = exocortex_storage::CHUNKED_COMMIT_ROWS / exocortex_storage::MEMORY_ROW_BODIES;
+    let (storage, mut server) = server_with_rows(0).await;
+    server.embedder = Some(Arc::new(SwappedModelEmbedder));
+    for index in 0..ROWS {
+        storage.upsert_memory(&seed_row_shape(index)).await.unwrap();
+    }
+    let _ = storage.take_audited_batch_rows();
+    let audit_before = count_reindex_audits(&storage).await;
+
+    let report = server.reindex_embeddings("audit").await.expect("reindex");
+    assert_eq!(report.reembedded, ROWS as u64);
+
+    // Each scan chunk lands on its own: the first (256 rows) as twelve
+    // pieces of 21 and one of 4, the second (44 rows) as two of 21 and one
+    // of 2, in commit order.
+    let scan = exocortex_wire::limits::MAX_MEMORIES_PER_BATCH;
+    let expected = [scan.min(ROWS), ROWS.saturating_sub(scan)]
+        .into_iter()
+        .filter(|rows| *rows > 0)
+        .flat_map(|rows| {
+            let full = vec![piece as u64; rows / piece];
+            let remainder = u64::try_from(rows % piece).expect("a small count");
+            full.into_iter()
+                .chain((rows % piece > 0).then_some(remainder))
+        })
+        .collect::<Vec<_>>();
+    let sizes = storage.take_audited_batch_rows();
+    assert_eq!(sizes, expected, "each scan chunk lands in budgeted pieces");
+    assert_eq!(
+        count_reindex_audits(&storage).await - audit_before,
+        expected.len() as u64,
+        "one audit event per committed piece"
+    );
+}
+
+async fn count_reindex_audits(storage: &InMemoryStorage) -> u64 {
+    storage
+        .audit_range("org", 0, 100_000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event["action"] == "reindex_embeddings")
+        .count() as u64
+}
+
 /// Reindex is idempotent (a deterministic model re-embeds to identical
 /// vectors) and backfills rows that committed WITHOUT vectors after an
 /// embedding failure.

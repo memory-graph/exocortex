@@ -267,15 +267,16 @@ fn journaled_chunks<'a>(
 
 /// D84: the commit plan for one step's rows, as index ranges into the step's
 /// memories and relationships. Each pair of ranges holds at most
-/// `CHUNKED_COMMIT_ROWS` store bodies: a memory row counts as three, because
-/// it costs about that much more than a relationship row, and a relationship
+/// `CHUNKED_COMMIT_ROWS` store bodies: a memory row counts as
+/// `MEMORY_ROW_BODIES`, because it costs about that much more than a
+/// relationship row, and a relationship
 /// row as two when its kind has an inverse companion. Memories come first, as
 /// they do in one commit, and every row lands in exactly one commit.
 fn journaled_chunk_plan(
     memories: usize,
     relationship_weights: &[usize],
 ) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-    const MEMORY_BODIES: usize = 3;
+    const MEMORY_BODIES: usize = exocortex_storage::MEMORY_ROW_BODIES;
     let mut plan = Vec::new();
     let mut memory_start = 0;
     let mut relationship_start = 0;
