@@ -239,6 +239,33 @@ cross-cutting gates (§3). Commits: one per milestone, `M<n>: <what and why>`.
     integration test (400ms bound; the pre-fix tree ConnectionDowns at
     that scale) keep that distance executable.
 
+### Live stack triage (2026-12-12)
+
+24. **A Dreams step's rows and a cycle's rollback are no longer one
+    atomic storage call each.** The `Storage` contract (R6-B10) says the
+    fence check and the complete restore share one linearization point,
+    and `upsert_batch_fenced_journaled` says the graph mutation never
+    appears without its journal record. Measured on copies of the
+    owner's graph (D82's scratch runs), a merge step that reached about
+    340 rows sent one compound query of roughly one megabyte: the store
+    client abandoned it at the 500 ms ceiling (deviation 23), and the
+    rollback of the rows it had committed walked every relationship in
+    the graph once per body, about 50 ms each, so a 353-part restore ran
+    for 21 s on the bundled darwin runtime while the node could not
+    connect. A consolidation step now commits in pieces of at most
+    `CHUNKED_COMMIT_ROWS` bodies, each piece its own fenced commit with
+    its own journal fragment, and the Falkor adapter applies a rollback
+    the same way; the restore and purge bodies find the current edge
+    between its own endpoints instead of scanning the graph. What is
+    kept: the fence check runs inside every piece, the journal records
+    each piece as it lands, and every restore body is idempotent, so an
+    interrupted rollback is finished by the next attempt while the
+    journal stays active. What is given up: all-or-nothing visibility of
+    one step and of one rollback, for the few hundred milliseconds the
+    pieces take. The Dreams-level guarantee (a failed cycle leaves no
+    trace once its journal is recovered) is unchanged and still pinned by
+    the mid-cycle failure and successor-recovery tests.
+
 ## Post-review round 1 (2026-08-24)
 
 The deep review of the M0–M8 implementation found two correctness bugs and

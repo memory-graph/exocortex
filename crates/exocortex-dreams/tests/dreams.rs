@@ -14,7 +14,9 @@ use exocortex_kernel::{
     Embedding, EmbeddingModel, Memory, MemoryContext, MemoryId, Provenance, RelKindId,
     Relationship, RelationshipId, RelationshipProperties, Visibility, LSN,
 };
-use exocortex_storage::{InMemoryStorage, LeaseKey, RegionKey, Storage, VisibilityContext};
+use exocortex_storage::{
+    InMemoryStorage, LeaseKey, RegionKey, Storage, VisibilityContext, CHUNKED_COMMIT_ROWS,
+};
 use futures::StreamExt;
 
 fn ontology() -> Arc<exocortex_kernel::Ontology> {
@@ -1437,5 +1439,74 @@ async fn successor_recovers_durable_cycle_journal_without_overwriting_concurrent
             .title,
         "successor-concurrent-version",
         "recovery compensates only the crashed cycle's owned LSN"
+    );
+}
+
+/// D84: a consolidation step with hundreds of rows reaches the store as small
+/// journaled commits. One commit with every row was a single compound query
+/// that ran for tens of seconds on the owner's graph.
+#[tokio::test]
+async fn large_steps_commit_in_bounded_journaled_chunks() {
+    const MEMBERS: usize = 40;
+    const EDGES: usize = 200;
+    let storage = InMemoryStorage::new(ontology());
+    let members: Vec<Memory> = (0..MEMBERS)
+        .map(|index| mem_with_embedding(index, None, unit(index)))
+        .collect();
+    let kind = kind_named("RelatedTo");
+    let mut edges = Vec::with_capacity(EDGES);
+    'pairs: for from in &members {
+        for to in &members {
+            if from.id == to.id {
+                continue;
+            }
+            edges.push(relationship(from.id, to.id, kind));
+            if edges.len() == EDGES {
+                break 'pairs;
+            }
+        }
+    }
+    storage.upsert_batch(&members, &edges).await.unwrap();
+    let engine = DreamsEngine::new(
+        Arc::new(storage.clone_dyn()),
+        DreamsTrigger::default(),
+        0.01,
+        0.05,
+        false,
+        "chunked-dreams".into(),
+    );
+    let region = RegionKey {
+        org: "o".into(),
+        project: "p".into(),
+        memory_type: 3,
+    };
+
+    let result = engine.try_consolidate(&region).await.expect("cycle");
+    assert_eq!(
+        result.strengthened.len(),
+        EDGES,
+        "every edge is strengthened"
+    );
+    let commits = storage.take_journaled_batch_rows();
+    for rows in &commits {
+        assert!(
+            *rows as usize <= CHUNKED_COMMIT_ROWS,
+            "no journaled commit carries more than the body budget: {commits:?}"
+        );
+    }
+    assert!(
+        commits.len() >= 4,
+        "the step was committed in pieces: {commits:?}"
+    );
+    let tail = &commits[commits.len() - 4..];
+    assert_eq!(
+        tail,
+        &[64u64, 64, 64, 8][..],
+        "the strengthened rows go in commits at the body budget, in order"
+    );
+    let strengthened_rows: u64 = tail.iter().sum();
+    assert_eq!(
+        strengthened_rows, EDGES as u64,
+        "every strengthened row lands once"
     );
 }

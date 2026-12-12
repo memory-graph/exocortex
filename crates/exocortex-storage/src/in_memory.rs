@@ -68,6 +68,7 @@ struct InMemoryInner {
     fail_next_batch_read: AtomicBool,
     fail_next_ingest_commit: AtomicBool,
     fail_idempotent_batch_at: AtomicU64,
+    journaled_batch_rows: Mutex<Vec<u64>>,
     #[cfg(feature = "testing")]
     fail_next_ingest_cleanup: AtomicBool,
     #[cfg(feature = "testing")]
@@ -207,6 +208,7 @@ impl InMemoryStorage {
                 fail_next_batch_read: AtomicBool::new(false),
                 fail_next_ingest_commit: AtomicBool::new(false),
                 fail_idempotent_batch_at: AtomicU64::new(0),
+                journaled_batch_rows: Default::default(),
                 #[cfg(feature = "testing")]
                 fail_next_ingest_cleanup: AtomicBool::new(false),
                 #[cfg(feature = "testing")]
@@ -346,6 +348,12 @@ impl InMemoryStorage {
             self.inner.point_reads.swap(0, Ordering::SeqCst),
             self.inner.batch_reads.swap(0, Ordering::SeqCst),
         )
+    }
+    /// Take the row counts of the journaled fenced batches committed so far,
+    /// in commit order (D84).
+    #[doc(hidden)]
+    pub fn take_journaled_batch_rows(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.inner.journaled_batch_rows.lock().unwrap())
     }
     fn next_lsn(&self) -> u64 {
         self.lsn.fetch_add(1, Ordering::SeqCst) + 1
@@ -2104,6 +2112,11 @@ impl Storage for InMemoryStorage {
         cycle_id: &str,
         lease: &OwnerLease,
     ) -> Result<FencedBatchCommit, StorageError> {
+        self.inner
+            .journaled_batch_rows
+            .lock()
+            .unwrap()
+            .push((ms.len() + rs.len()) as u64);
         let (mut committed, invalidations) = {
             let _gate = self.inner.mutation_gate.lock().unwrap();
             self.check_lease_current(lease)?;

@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tracing::{info, instrument, warn};
 
 use exocortex_kernel::{Memory, MemoryId, Provenance, Relationship, RelationshipId, LSN};
-use exocortex_storage::{FencedBatchCommit, FencedRestore, LeaseKey, RegionKey, Storage};
+use exocortex_storage::{
+    FencedBatchCommit, FencedRestore, LeaseKey, RegionKey, Storage, CHUNKED_COMMIT_ROWS,
+};
 
 use mcr2::{
     compute_sparsity, effective_strength, GraphSparsity, MCR2Engine, MCR2Value, MemoryWithEmbedding,
@@ -241,6 +243,67 @@ fn dreams_ontology() -> &'static exocortex_kernel::Ontology {
         exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
             .expect("the compiled development ontology must be valid")
     })
+}
+
+/// D84: the slices of one step's rows that go into each journaled commit.
+fn journaled_chunks<'a>(
+    memories: &'a [Memory],
+    relationships: &'a [Relationship],
+) -> Vec<(&'a [Memory], &'a [Relationship])> {
+    let ontology = dreams_ontology();
+    let weights: Vec<_> = relationships
+        .iter()
+        .map(|relationship| {
+            1 + usize::from(exocortex_kernel::materialize_inverse(ontology, relationship).is_some())
+        })
+        .collect();
+    journaled_chunk_plan(memories.len(), &weights)
+        .into_iter()
+        .map(|(memory_range, relationship_range)| {
+            (&memories[memory_range], &relationships[relationship_range])
+        })
+        .collect()
+}
+
+/// D84: the commit plan for one step's rows, as index ranges into the step's
+/// memories and relationships. Each pair of ranges holds at most
+/// `CHUNKED_COMMIT_ROWS` store bodies: a memory row counts as three, because
+/// it costs about that much more than a relationship row, and a relationship
+/// row as two when its kind has an inverse companion. Memories come first, as
+/// they do in one commit, and every row lands in exactly one commit.
+fn journaled_chunk_plan(
+    memories: usize,
+    relationship_weights: &[usize],
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    const MEMORY_BODIES: usize = 3;
+    let mut plan = Vec::new();
+    let mut memory_start = 0;
+    let mut relationship_start = 0;
+    let mut used = 0;
+    for index in 0..memories {
+        if used > 0 && used + MEMORY_BODIES > CHUNKED_COMMIT_ROWS {
+            plan.push((memory_start..index, relationship_start..relationship_start));
+            memory_start = index;
+            used = 0;
+        }
+        used += MEMORY_BODIES;
+    }
+    for (index, weight) in relationship_weights.iter().enumerate() {
+        if used > 0 && used + weight > CHUNKED_COMMIT_ROWS {
+            plan.push((memory_start..memories, relationship_start..index));
+            memory_start = memories;
+            relationship_start = index;
+            used = 0;
+        }
+        used += weight;
+    }
+    if memory_start < memories || relationship_start < relationship_weights.len() {
+        plan.push((
+            memory_start..memories,
+            relationship_start..relationship_weights.len(),
+        ));
+    }
+    plan
 }
 
 /// The Dreams engine: queue-fed, lease-gated, per-region.
@@ -1319,18 +1382,13 @@ impl<S: Storage + 'static> DreamsEngine<S> {
                 let relationship_updates: Vec<_> = relationship_updates.into_values().collect();
                 journal
                     .prepare_relationship_writes(&relationship_updates, &working_set.relationships);
-                let commit = self
-                    .storage
-                    .upsert_batch_fenced_journaled(
-                        &[m.clone()],
-                        &relationship_updates,
-                        &journal.restore(),
-                        journal.cycle_id.as_str(),
-                        lease,
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                journal.record_commit(&commit);
+                self.commit_journaled(
+                    journal,
+                    lease,
+                    std::slice::from_ref(&m),
+                    &relationship_updates,
+                )
+                .await?;
                 working_set.memories.insert(m.id, m);
                 working_set.apply_relationship_writes(&relationship_updates);
                 res.merged.push(c.b);
@@ -1394,18 +1452,7 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             res.strengthened.push(r.id);
         }
         if !updates.is_empty() {
-            let commit = self
-                .storage
-                .upsert_batch_fenced_journaled(
-                    &[],
-                    &updates,
-                    &journal.restore(),
-                    journal.cycle_id.as_str(),
-                    lease,
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            journal.record_commit(&commit);
+            self.commit_journaled(journal, lease, &[], &updates).await?;
             working_set.apply_relationship_writes(&updates);
         }
         Ok(())
@@ -1482,18 +1529,7 @@ impl<S: Storage + 'static> DreamsEngine<S> {
         }
         if !fresh.is_empty() {
             journal.prepare_relationship_writes(&fresh, &working_set.relationships);
-            let commit = self
-                .storage
-                .upsert_batch_fenced_journaled(
-                    &[],
-                    &fresh,
-                    &journal.restore(),
-                    journal.cycle_id.as_str(),
-                    lease,
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            journal.record_commit(&commit);
+            self.commit_journaled(journal, lease, &[], &fresh).await?;
             res.similar_edges.extend(fresh.iter().map(|e| e.id));
             working_set.apply_relationship_writes(&fresh);
             metrics::counter!("exocortex_dreams_similar_edges_total").increment(fresh.len() as u64);
@@ -1744,18 +1780,8 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             return Ok(());
         }
         journal.prepare_relationship_writes(&new_edges, &working_set.relationships);
-        let commit = self
-            .storage
-            .upsert_batch_fenced_journaled(
-                &new_memories,
-                &new_edges,
-                &journal.restore(),
-                journal.cycle_id.as_str(),
-                lease,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        journal.record_commit(&commit);
+        self.commit_journaled(journal, lease, &new_memories, &new_edges)
+            .await?;
         for memory in &new_memories {
             working_set.memories.insert(memory.id, memory.clone());
         }
@@ -1776,7 +1802,37 @@ impl<S: Storage + 'static> DreamsEngine<S> {
         res.pruned.sort_by_key(|(id, _)| *id);
     }
 
-    /// Restore the complete semantic preimage in one fenced storage call.
+    /// D84: commit one step's rows as small journaled commits, each under the
+    /// same lease and each carrying its own journal fragment. One commit with
+    /// every row was a single compound query that ran past the store client's
+    /// response ceiling once a step reached a few hundred rows. The journal
+    /// records each commit as it lands, so a failure between two commits still
+    /// rolls back everything the step wrote.
+    async fn commit_journaled(
+        &self,
+        journal: &mut CycleJournal,
+        lease: &exocortex_storage::OwnerLease,
+        memories: &[Memory],
+        relationships: &[Relationship],
+    ) -> anyhow::Result<()> {
+        for (chunk_memories, chunk_relationships) in journaled_chunks(memories, relationships) {
+            let commit = self
+                .storage
+                .upsert_batch_fenced_journaled(
+                    chunk_memories,
+                    chunk_relationships,
+                    &journal.restore(),
+                    journal.cycle_id.as_str(),
+                    lease,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            journal.record_commit(&commit);
+        }
+        Ok(())
+    }
+
+    /// Restore the complete semantic preimage through fenced storage calls.
     /// Only ids absent from the preimage are physically removed.
     async fn rollback(
         &self,
@@ -2580,5 +2636,53 @@ impl<S: Storage + 'static> DreamsEngine<S> {
         };
         self.write_audit(&res).await?;
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod journaled_chunk_tests {
+    use super::*;
+
+    /// Run a plan and return each commit's (memories, relationships) after
+    /// checking that no commit exceeds the body budget and that every row
+    /// lands in exactly one commit, in order.
+    fn check_plan(memories: usize, weights: &[usize]) -> Vec<(usize, usize)> {
+        let mut seen_memories = Vec::new();
+        let mut seen_relationships = Vec::new();
+        let mut sizes = Vec::new();
+        for (memory_range, relationship_range) in journaled_chunk_plan(memories, weights) {
+            let bodies = memory_range.len() * 3
+                + relationship_range
+                    .clone()
+                    .map(|index| weights[index])
+                    .sum::<usize>();
+            assert!(bodies <= CHUNKED_COMMIT_ROWS, "a commit of {bodies} bodies");
+            seen_memories.extend(memory_range.clone());
+            seen_relationships.extend(relationship_range.clone());
+            sizes.push((memory_range.len(), relationship_range.len()));
+        }
+        assert!(seen_memories.into_iter().eq(0..memories));
+        assert!(seen_relationships.into_iter().eq(0..weights.len()));
+        sizes
+    }
+
+    /// D84: a Dreams step's rows reach the store as commits of at most
+    /// `CHUNKED_COMMIT_ROWS` bodies, each row in exactly one commit, with
+    /// inverse companions and heavier memory rows counted.
+    #[test]
+    fn journaled_commits_are_bounded_and_cover_every_row_once() {
+        assert!(journaled_chunk_plan(0, &[]).is_empty());
+        assert_eq!(check_plan(1, &[]), vec![(1, 0)]);
+        assert_eq!(
+            check_plan(0, &vec![1; 200]),
+            vec![(0, 64), (0, 64), (0, 64), (0, 8)]
+        );
+        assert_eq!(
+            check_plan(3, &vec![2; 100]),
+            vec![(3, 27), (0, 32), (0, 32), (0, 9)]
+        );
+        assert_eq!(check_plan(30, &[]), vec![(21, 0), (9, 0)]);
+        let mixed: Vec<usize> = (0..500).map(|index| index % 3 + 1).collect();
+        assert!(check_plan(7, &mixed).len() > 1);
     }
 }

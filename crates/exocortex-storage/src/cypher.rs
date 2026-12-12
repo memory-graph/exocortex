@@ -458,12 +458,17 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // D84: the current edge is looked up between its own endpoints. The
+    // unanchored `()-[r]->()` form walks every relationship in the graph once
+    // per body, which on the owner's graph cost about 50 ms per body and
+    // turned a 300-row rollback into a 20-second query.
     reg!(Template {
         id: "batch_purge_relationship_if_current",
         read_only: false,
-        required_params: &["rel_id", "kind_label", "owned_lsns"],
+        required_params: &["rel_id", "from", "to", "kind_label", "owned_lsns"],
         cypher: r#"
-            OPTIONAL MATCH ()-[r]->() WHERE r.id = $rel_id
+            OPTIONAL MATCH (src:Memory {id: $from}), (dst:Memory {id: $to})
+            OPTIONAL MATCH (src)-[r]->(dst) WHERE r.id = $rel_id
             OPTIONAL MATCH (h:_RelationshipAssertion {id: $rel_id})
             WITH r, h ORDER BY h.lsn DESC
             WITH r, startNode(r) AS a, endNode(r) AS b,
@@ -551,9 +556,10 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
             "recorded_at",
             "lsn"
         ],
+        // D84: anchored on the row's own endpoints, like `batch_upsert_relationship`.
         cypher: r#"
             MATCH (a:Memory {id: $from}), (b:Memory {id: $to})
-            OPTIONAL MATCH ()-[old]->() WHERE old.id = $rel_id
+            OPTIONAL MATCH (a)-[old]->(b) WHERE old.id = $rel_id
             OPTIONAL MATCH (h:_RelationshipAssertion {id: $rel_id})
             WITH a, b, old, h ORDER BY h.lsn DESC
             WITH a, b, old, old.lsn IN $owned_lsns AS current_owned, collect(h) AS history

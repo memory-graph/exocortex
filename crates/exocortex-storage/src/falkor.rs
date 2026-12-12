@@ -4457,6 +4457,8 @@ impl Storage for FalkorStorage {
                 "batch_purge_relationship_if_current",
                 serde_json::json!({
                     "rel_id": hex(&relationship.id.0),
+                    "from": hex(&relationship.from.0),
+                    "to": hex(&relationship.to.0),
                     "kind_label": self.kind_label(relationship.kind)?,
                     "owned_lsns": owned_lsns,
                 }),
@@ -4552,10 +4554,27 @@ impl Storage for FalkorStorage {
             });
             next += 1;
         }
-        if !self.run_atomic_parts(&parts).await? {
-            return Err(StorageError::FencedWriteRejected {
-                lease_epoch: lease.epoch,
-            });
+        // D84: the restore goes in as small commits, each fenced by the lease
+        // guard. One commit with every body was a single query that ran for
+        // tens of seconds on the owner's graph; every restore body is
+        // idempotent (it acts only on rows still owned), so a restore
+        // interrupted between commits is completed by its next attempt.
+        let (lease_guard, bodies) = parts.split_first().expect("lease guard is always first");
+        let empty: &[(&str, serde_json::Value)] = &[];
+        let chunks: Vec<&[(&str, serde_json::Value)]> = if bodies.is_empty() {
+            vec![empty]
+        } else {
+            bodies.chunks(CHUNKED_COMMIT_ROWS).collect()
+        };
+        for chunk in chunks {
+            let mut commit_parts = Vec::with_capacity(chunk.len() + 1);
+            commit_parts.push(lease_guard.clone());
+            commit_parts.extend(chunk.iter().cloned());
+            if !self.run_atomic_parts(&commit_parts).await? {
+                return Err(StorageError::FencedWriteRejected {
+                    lease_epoch: lease.epoch,
+                });
+            }
         }
         self.chaos_record_successor_restore(&block, lease).await?;
         self.publish_batch(&invalidations).await;
