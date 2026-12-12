@@ -211,6 +211,8 @@ pub struct IngestServer<S: Storage> {
     /// D79: how a failed post-ingest delivery waits before its effect may be
     /// claimed again.
     effect_retry: exocortex_storage::EffectRetryPolicy,
+    /// D86: how often the drainer re-reads the outbox for its two gauges.
+    effect_backlog_refresh: std::time::Duration,
     /// D6 grouping rules selected by the registered source flavor.
     grouping_rules: Arc<Vec<crate::grouping::GroupingRule>>,
     /// D62: where ontology-pressure rejections are tallied.
@@ -315,6 +317,8 @@ pub const SIMILAR_HINT_THRESHOLD: f32 = 0.92;
 /// merge path rather than wiring them together first.
 pub const SIMILAR_TO_SEED_THRESHOLD: f32 = 0.85;
 const DEFAULT_CONCURRENT_SUBMITS: usize = 64;
+/// D86: how often the drainer re-reads the outbox for its gauges.
+const DEFAULT_BACKLOG_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl<S: Storage> Clone for IngestServer<S> {
     fn clone(&self) -> Self {
@@ -347,6 +351,7 @@ impl<S: Storage> Clone for IngestServer<S> {
             submit_permits: self.submit_permits.clone(),
             post_ingest_notify: self.post_ingest_notify.clone(),
             effect_retry: self.effect_retry,
+            effect_backlog_refresh: self.effect_backlog_refresh,
             grouping_rules: self.grouping_rules.clone(),
             seen_snapshots: self.seen_snapshots.clone(),
             demand_sink: self.demand_sink.clone(),
@@ -396,6 +401,7 @@ impl<S: Storage> IngestServer<S> {
             submit_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_CONCURRENT_SUBMITS)),
             post_ingest_notify: Arc::new(tokio::sync::Notify::new()),
             effect_retry: exocortex_storage::EffectRetryPolicy::default(),
+            effect_backlog_refresh: DEFAULT_BACKLOG_REFRESH,
             grouping_rules: Arc::new(crate::grouping::grouping_rules().to_vec()),
             demand_sink: Arc::new(crate::demand::NoDemandSink),
         }
@@ -484,6 +490,13 @@ impl<S: Storage> IngestServer<S> {
         policy: exocortex_storage::EffectRetryPolicy,
     ) -> Self {
         self.effect_retry = policy;
+        self
+    }
+
+    /// D86: set how often the drainer re-reads the outbox for its pending
+    /// and parked gauges. The default is 30 seconds; tests shorten it.
+    pub fn with_ingest_effect_backlog_refresh(mut self, every: std::time::Duration) -> Self {
+        self.effect_backlog_refresh = every;
         self
     }
 
@@ -2330,7 +2343,6 @@ impl<S: Storage + 'static> IngestServer<S> {
     /// permits or losing crash-recovery state.
     pub async fn run_post_ingest_effects(self: Arc<Self>) {
         const CLAIM_LEASE_MS: i64 = 30_000;
-        const BACKLOG_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
         // D74: only a different build resumes parked effects, so rebooting
         // the same binary never re-runs work it already parked.
         const RESUME_BUILD: &str = env!("CARGO_PKG_VERSION");
@@ -2344,6 +2356,14 @@ impl<S: Storage + 'static> IngestServer<S> {
             tracing::warn!(%error, "parked post-ingest effects were not resumed");
         }
         loop {
+            // D86: the gauges keep their own clock. Refreshing only when no
+            // effect was claimable left them at their boot-time value for
+            // as long as a backlog drained, so a healthy drain and a stuck
+            // one read the same.
+            if backlog_refreshed.is_none_or(|at| at.elapsed() >= self.effect_backlog_refresh) {
+                backlog_refreshed = Some(std::time::Instant::now());
+                self.refresh_ingest_effect_backlog().await;
+            }
             match self.storage.pending_ingest_effect_cleanups(1).await {
                 Ok(cleanups) if !cleanups.is_empty() => {
                     let claimed = &cleanups[0];
@@ -2380,10 +2400,6 @@ impl<S: Storage + 'static> IngestServer<S> {
                 .await
             {
                 Ok(None) => {
-                    if backlog_refreshed.is_none_or(|at| at.elapsed() >= BACKLOG_REFRESH) {
-                        backlog_refreshed = Some(std::time::Instant::now());
-                        self.refresh_ingest_effect_backlog().await;
-                    }
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = self.post_ingest_notify.notified() => {

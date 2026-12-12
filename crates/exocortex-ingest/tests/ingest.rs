@@ -2376,3 +2376,68 @@ async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
     assert_eq!(memories, 2, "each effect was delivered exactly once");
     drainer.abort();
 }
+
+/// D86: the outbox gauges keep moving while a backlog drains. They were
+/// refreshed only when no effect was claimable, so a drain read the same
+/// as a stuck outbox from one boot to the next.
+#[tokio::test]
+async fn the_outbox_gauges_refresh_while_the_backlog_is_draining() {
+    let base = server().with_ingest_effect_backlog_refresh(std::time::Duration::ZERO);
+    let dreams = Arc::new(exocortex_dreams::DreamsEngine::new(
+        base.storage.clone(),
+        exocortex_dreams::trigger::DreamsTrigger {
+            memory_threshold: u32::MAX,
+            edge_threshold: u32::MAX,
+            age_floor_days: u32::MAX,
+            min_interval_hours: 0,
+        },
+        0.01,
+        0.05,
+        false,
+        "gauge-refresh".into(),
+    ));
+    let srv = Arc::new(base.with_dreams(dreams));
+    const EFFECTS: u32 = 300;
+    for index in 0..EFFECTS {
+        let key = exocortex_storage::IngestBatchKey {
+            org_id: "org".into(),
+            producer_id: "producer".into(),
+            batch_id: format!("gauge-{index}").into(),
+        };
+        let effect = exocortex_storage::PostIngestEffect {
+            effect_id: format!("gauge-{{\"batch_id\":\"{index}\"}}").into(),
+            session_memory_ids: vec![],
+            region_deltas: vec![],
+        };
+        srv.storage
+            .commit_ingest_batch_with_effect(&key, &[], &[], 0, &effect)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        srv.storage.ingest_effect_backlog().await.unwrap().pending,
+        u64::from(EFFECTS)
+    );
+    let _ = srv.storage.take_backlog_reads();
+
+    let drainer = tokio::spawn(srv.clone().run_post_ingest_effects());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !srv
+            .storage
+            .pending_ingest_effects(1)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the backlog drains");
+    drainer.abort();
+    let reads = srv.storage.take_backlog_reads();
+    assert!(
+        reads >= u64::from(EFFECTS),
+        "the gauges were read {reads} times while {EFFECTS} effects drained"
+    );
+}

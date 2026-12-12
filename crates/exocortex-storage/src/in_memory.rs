@@ -70,6 +70,7 @@ struct InMemoryInner {
     fail_idempotent_batch_at: AtomicU64,
     journaled_batch_rows: Mutex<Vec<u64>>,
     audited_batch_rows: Mutex<Vec<u64>>,
+    backlog_reads: AtomicU64,
     #[cfg(feature = "testing")]
     fail_next_ingest_cleanup: AtomicBool,
     #[cfg(feature = "testing")]
@@ -215,6 +216,7 @@ impl InMemoryStorage {
                 fail_idempotent_batch_at: AtomicU64::new(0),
                 journaled_batch_rows: Default::default(),
                 audited_batch_rows: Default::default(),
+                backlog_reads: AtomicU64::new(0),
                 #[cfg(feature = "testing")]
                 fail_next_ingest_cleanup: AtomicBool::new(false),
                 #[cfg(feature = "testing")]
@@ -380,6 +382,12 @@ impl InMemoryStorage {
     #[doc(hidden)]
     pub fn take_audited_batch_rows(&self) -> Vec<u64> {
         std::mem::take(&mut *self.inner.audited_batch_rows.lock().unwrap())
+    }
+    /// Take how many times the outbox gauges were read since the last call
+    /// (D86).
+    #[doc(hidden)]
+    pub fn take_backlog_reads(&self) -> u64 {
+        self.inner.backlog_reads.swap(0, Ordering::SeqCst)
     }
     fn next_lsn(&self) -> u64 {
         self.lsn.fetch_add(1, Ordering::SeqCst) + 1
@@ -1269,6 +1277,7 @@ impl Storage for InMemoryStorage {
         Ok(resumed)
     }
     async fn ingest_effect_backlog(&self) -> Result<IngestEffectBacklog, StorageError> {
+        self.inner.backlog_reads.fetch_add(1, Ordering::SeqCst);
         let effects = self.inner.ingest_effects.lock().unwrap();
         let mut backlog = IngestEffectBacklog::default();
         for row in effects.values().filter(|row| !row.acknowledged) {
