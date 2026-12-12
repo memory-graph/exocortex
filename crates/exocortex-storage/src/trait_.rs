@@ -212,23 +212,26 @@ pub trait Storage: Send + Sync + 'static {
         ))
     }
     /// Record one failed delivery under its active claim: release the
-    /// claim, count the attempt, and park the effect once it has failed
+    /// claim, count the attempt, park the effect once it has failed
     /// [`MAX_INGEST_EFFECT_ATTEMPTS`](crate::MAX_INGEST_EFFECT_ATTEMPTS)
-    /// times. Returns whether this failure parked it; a lost claim
-    /// records nothing.
+    /// times, and hold the effect until its retry wait under `retry` has
+    /// passed (D79). A parked effect is admitted again once its wait ends.
+    /// Returns whether this failure parked it; a lost claim records nothing.
     async fn fail_ingest_effect(
         &self,
         effect_id: &str,
         claim_token: &str,
         error: &str,
+        retry: &crate::EffectRetryPolicy,
     ) -> crate::Result<bool> {
-        let _ = (effect_id, claim_token, error);
+        let _ = (effect_id, claim_token, error, retry);
         Err(StorageError::Backend(
             "ingest effect parking unsupported".into(),
         ))
     }
     /// Make parked effects claimable again when `build` differs from the
-    /// build that last resumed them. Returns how many effects resumed.
+    /// build that last resumed them, clearing their retry waits. Returns how
+    /// many effects resumed.
     async fn resume_parked_ingest_effects(&self, build: &str) -> crate::Result<u32> {
         let _ = build;
         Err(StorageError::Backend(

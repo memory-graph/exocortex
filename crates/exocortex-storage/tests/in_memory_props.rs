@@ -9,9 +9,9 @@ use exocortex_kernel::{
 use exocortex_pack_dev_v1::pack_def;
 use exocortex_storage::{
     memory_visible, AuditEvent, DiscoveryAcceptance, DiscoveryProposal, DiscoveryRecord,
-    FencedRestore, InMemoryStorage, IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog,
-    IngestRegionDelta, LeaseKey, MemoryFilter, PostIngestEffect, RegionKey, Storage, StorageError,
-    VisibilityContext, MAX_INGEST_EFFECT_ATTEMPTS,
+    EffectRetryPolicy, FencedRestore, InMemoryStorage, IngestBatchKey, IngestCommitOutcome,
+    IngestEffectBacklog, IngestRegionDelta, LeaseKey, MemoryFilter, PostIngestEffect, RegionKey,
+    Storage, StorageError, VisibilityContext, MAX_INGEST_EFFECT_ATTEMPTS,
 };
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -856,7 +856,12 @@ async fn poison_effect_parks_and_only_a_new_build_resumes_it() {
             .expect("a claimable effect");
         assert!(claimed.effect.effect_id.contains("0000-poison"));
         let parked = store
-            .fail_ingest_effect(&claimed.effect.effect_id, "worker", "boom")
+            .fail_ingest_effect(
+                &claimed.effect.effect_id,
+                "worker",
+                "boom",
+                &immediate_retry(),
+            )
             .await
             .unwrap();
         assert_eq!(parked, attempt == MAX_INGEST_EFFECT_ATTEMPTS);
@@ -910,7 +915,12 @@ async fn poison_effect_parks_and_only_a_new_build_resumes_it() {
         .expect("the resumed effect is claimable");
     assert!(resumed.effect.effect_id.contains("0000-poison"));
     assert!(!store
-        .fail_ingest_effect(&resumed.effect.effect_id, "not-the-worker", "boom")
+        .fail_ingest_effect(
+            &resumed.effect.effect_id,
+            "not-the-worker",
+            "boom",
+            &immediate_retry(),
+        )
         .await
         .unwrap());
     assert!(
@@ -1321,5 +1331,149 @@ async fn audited_batch_upsert_is_atomic_with_its_audit_row() {
         storage.audit_range("org", 0, 10).await.unwrap().len(),
         before,
         "no audit row without the rows"
+    );
+}
+
+/// D79: attempts follow at once, for the tests that count them; a parked
+/// effect then stays parked for an hour, so only a new build resumes it.
+fn immediate_retry() -> EffectRetryPolicy {
+    EffectRetryPolicy {
+        retry_after: std::time::Duration::ZERO,
+        readmit_after: std::time::Duration::from_secs(3600),
+    }
+}
+
+async fn commit_effect_with_id(store: &InMemoryStorage, batch_id: &str) {
+    let key = IngestBatchKey {
+        org_id: "org".into(),
+        producer_id: "producer".into(),
+        batch_id: batch_id.into(),
+    };
+    let effect = PostIngestEffect {
+        effect_id: format!("{{\"batch_id\":\"{batch_id}\"}}").into(),
+        session_memory_ids: vec![],
+        region_deltas: vec![],
+    };
+    store
+        .commit_ingest_batch_with_effect(&key, &[], &[], 0, &effect)
+        .await
+        .unwrap();
+}
+
+/// D79: a failed delivery holds its effect for the retry wait. Before, the
+/// claim query took the failed effect again at once, so five attempts landed
+/// within seconds.
+#[tokio::test]
+async fn a_failed_effect_waits_out_its_retry_before_it_is_claimed_again() {
+    let store = InMemoryStorage::new(ontology());
+    commit_effect_with_id(&store, "0000-flaky").await;
+    commit_effect_with_id(&store, "ffff-healthy").await;
+    let spaced = EffectRetryPolicy {
+        retry_after: std::time::Duration::from_millis(400),
+        readmit_after: std::time::Duration::from_secs(3600),
+    };
+
+    let flaky = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("a claimable effect");
+    assert!(flaky.effect.effect_id.contains("0000-flaky"));
+    assert!(!store
+        .fail_ingest_effect(&flaky.effect.effect_id, "worker", "boom", &spaced)
+        .await
+        .unwrap());
+
+    // Inside the retry wait the failed effect is passed over for the next one.
+    let healthy = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("the effect behind the waiting one is claimable");
+    assert!(healthy.effect.effect_id.contains("ffff-healthy"));
+    assert!(store
+        .acknowledge_ingest_effect(&healthy.effect.effect_id, "worker")
+        .await
+        .unwrap());
+    assert!(store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .is_none());
+
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let again = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("the wait over, the failed effect is claimable again");
+    assert!(again.effect.effect_id.contains("0000-flaky"));
+}
+
+/// D79: a parked effect is readmitted after its longer wait with a fresh
+/// round of attempts, without a build change. Before, only a new build
+/// resumed it.
+#[tokio::test]
+async fn a_parked_effect_is_readmitted_after_its_wait_without_a_build_change() {
+    let store = InMemoryStorage::new(ontology());
+    commit_effect_with_id(&store, "0000-poison").await;
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.0").await.unwrap(),
+        0
+    );
+    let spaced = EffectRetryPolicy {
+        retry_after: std::time::Duration::ZERO,
+        readmit_after: std::time::Duration::from_millis(300),
+    };
+    for attempt in 1..=MAX_INGEST_EFFECT_ATTEMPTS {
+        let claimed = store
+            .claim_ingest_effect("worker", 30_000)
+            .await
+            .unwrap()
+            .expect("a claimable effect");
+        let parked = store
+            .fail_ingest_effect(&claimed.effect.effect_id, "worker", "boom", &spaced)
+            .await
+            .unwrap();
+        assert_eq!(parked, attempt == MAX_INGEST_EFFECT_ATTEMPTS);
+    }
+    assert_eq!(
+        store.ingest_effect_backlog().await.unwrap(),
+        IngestEffectBacklog {
+            pending: 1,
+            parked: 1
+        }
+    );
+    assert!(store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.resume_parked_ingest_effects("1.0.0").await.unwrap(),
+        0,
+        "the same build changes nothing"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let readmitted = store
+        .claim_ingest_effect("worker", 30_000)
+        .await
+        .unwrap()
+        .expect("the parked effect is readmitted once its wait has passed");
+    assert!(readmitted.effect.effect_id.contains("0000-poison"));
+    assert!(
+        !store
+            .fail_ingest_effect(&readmitted.effect.effect_id, "worker", "boom", &spaced)
+            .await
+            .unwrap(),
+        "the readmitted effect starts a fresh round of attempts"
+    );
+    assert_eq!(
+        store.ingest_effect_backlog().await.unwrap(),
+        IngestEffectBacklog {
+            pending: 1,
+            parked: 0
+        }
     );
 }

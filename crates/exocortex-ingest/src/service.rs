@@ -208,6 +208,9 @@ pub struct IngestServer<S: Storage> {
     pub submit_permits: Arc<tokio::sync::Semaphore>,
     /// Wakes the durable-effect drainer after a newly committed outbox row.
     post_ingest_notify: Arc<tokio::sync::Notify>,
+    /// D79: how a failed post-ingest delivery waits before its effect may be
+    /// claimed again.
+    effect_retry: exocortex_storage::EffectRetryPolicy,
     /// D6 grouping rules selected by the registered source flavor.
     grouping_rules: Arc<Vec<crate::grouping::GroupingRule>>,
     /// D62: where ontology-pressure rejections are tallied.
@@ -343,6 +346,7 @@ impl<S: Storage> Clone for IngestServer<S> {
             ingest_similarity_seeding: self.ingest_similarity_seeding,
             submit_permits: self.submit_permits.clone(),
             post_ingest_notify: self.post_ingest_notify.clone(),
+            effect_retry: self.effect_retry,
             grouping_rules: self.grouping_rules.clone(),
             seen_snapshots: self.seen_snapshots.clone(),
             demand_sink: self.demand_sink.clone(),
@@ -391,6 +395,7 @@ impl<S: Storage> IngestServer<S> {
             ingest_similarity_seeding: false,
             submit_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_CONCURRENT_SUBMITS)),
             post_ingest_notify: Arc::new(tokio::sync::Notify::new()),
+            effect_retry: exocortex_storage::EffectRetryPolicy::default(),
             grouping_rules: Arc::new(crate::grouping::grouping_rules().to_vec()),
             demand_sink: Arc::new(crate::demand::NoDemandSink),
         }
@@ -468,6 +473,17 @@ impl<S: Storage> IngestServer<S> {
     /// trigger (IN4). The caller owns the engine's `run` loop.
     pub fn with_dreams(mut self, engine: Arc<exocortex_dreams::DreamsEngine<S>>) -> Self {
         self.dreams = Some(engine);
+        self
+    }
+
+    /// D79: set how a failed post-ingest delivery waits before its effect
+    /// may be claimed again. The default spaces the attempts by a minute and
+    /// readmits a parked effect after fifteen; tests shorten both.
+    pub fn with_ingest_effect_retry_policy(
+        mut self,
+        policy: exocortex_storage::EffectRetryPolicy,
+    ) -> Self {
+        self.effect_retry = policy;
         self
     }
 
@@ -2420,7 +2436,10 @@ impl<S: Storage + 'static> IngestServer<S> {
 
     /// D74: a failed delivery releases its claim and counts one attempt.
     /// An effect that keeps failing is parked and said once at ERROR;
-    /// the drainer then moves on to later effects.
+    /// the drainer then moves on to later effects. D79: the effect waits
+    /// before it may be claimed again, so a transient failure is retried
+    /// after a minute instead of burning its attempts within seconds, and a
+    /// parked effect is readmitted after its longer wait.
     async fn record_failed_delivery(
         &self,
         effect: &PostIngestEffect,
@@ -2429,7 +2448,12 @@ impl<S: Storage + 'static> IngestServer<S> {
     ) {
         let parked = match self
             .storage
-            .fail_ingest_effect(effect.effect_id.as_str(), claim_token, error)
+            .fail_ingest_effect(
+                effect.effect_id.as_str(),
+                claim_token,
+                error,
+                &self.effect_retry,
+            )
             .await
         {
             Ok(parked) => parked,
@@ -2447,7 +2471,8 @@ impl<S: Storage + 'static> IngestServer<S> {
             tracing::error!(
                 effect_id = %effect.effect_id,
                 error = %error,
-                "post-ingest effect parked after repeated delivery failures; later effects continue and a new build resumes it"
+                readmit_after = ?self.effect_retry.readmit_after,
+                "post-ingest effect parked after repeated delivery failures; later effects continue, and it is readmitted after its wait or by a new build"
             );
         } else {
             tracing::warn!(

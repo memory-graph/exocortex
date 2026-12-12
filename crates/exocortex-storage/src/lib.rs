@@ -26,11 +26,12 @@ pub use trait_::{Storage, StorageError};
 pub use types::{
     memory_visible, relationship_visible, AuditEvent, ClaimedPostIngestEffect, CommitRecord,
     CycleJournalRecord, CycleJournalState, CypherQuery, Direction, DiscoveryAcceptance,
-    DiscoveryProposal, DiscoveryRecord, Embedding, FencedBatchCommit, FencedRestore, GraphSnapshot,
-    IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta, Invalidation,
-    LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, ResultSet, SettledIngestBatch,
-    StorageBackendId, StorageCapabilities, TraversalSpec, VisibilityContext, CHUNKED_COMMIT_ROWS,
-    CLIENT_SAFE_BATCH_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS,
+    DiscoveryProposal, DiscoveryRecord, EffectRetryPolicy, Embedding, FencedBatchCommit,
+    FencedRestore, GraphSnapshot, IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog,
+    IngestRegionDelta, Invalidation, LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect,
+    RegionKey, ResultSet, SettledIngestBatch, StorageBackendId, StorageCapabilities, TraversalSpec,
+    VisibilityContext, CHUNKED_COMMIT_ROWS, CLIENT_SAFE_BATCH_ROWS, MAX_COMPOUND_BATCH_ROWS,
+    MAX_INGEST_EFFECT_ATTEMPTS,
 };
 
 /// Result alias for storage operations (§6.1).

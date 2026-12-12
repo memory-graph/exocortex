@@ -73,6 +73,8 @@ struct InMemoryInner {
     fail_next_ingest_cleanup: AtomicBool,
     #[cfg(feature = "testing")]
     unacknowledgeable_ingest_effect: Mutex<Option<smol_str::SmolStr>>,
+    #[cfg(feature = "testing")]
+    transient_ack_failures: Mutex<HashMap<smol_str::SmolStr, u32>>,
     #[cfg(test)]
     fence_checkpoint: Mutex<Option<std::sync::Arc<FenceCheckpoint>>>,
     #[cfg(test)]
@@ -108,6 +110,8 @@ struct InMemoryIngestEffect {
     claim: Option<(smol_str::SmolStr, std::time::Instant)>,
     /// Failed deliveries counted by `fail_ingest_effect` (D74).
     attempts: u32,
+    /// D79: when the effect may be claimed again after a failed delivery.
+    retry_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -213,6 +217,8 @@ impl InMemoryStorage {
                 fail_next_ingest_cleanup: AtomicBool::new(false),
                 #[cfg(feature = "testing")]
                 unacknowledgeable_ingest_effect: Default::default(),
+                #[cfg(feature = "testing")]
+                transient_ack_failures: Default::default(),
                 mutation_gate: Default::default(),
                 #[cfg(test)]
                 fence_checkpoint: Default::default(),
@@ -277,6 +283,18 @@ impl InMemoryStorage {
     pub fn reject_ingest_effect_acknowledgement(&self, effect_id: &str) {
         *self.inner.unacknowledgeable_ingest_effect.lock().unwrap() =
             Some(smol_str::SmolStr::new(effect_id));
+    }
+    /// Make the next `times` acknowledgements of one effect fail, then let
+    /// them through: the transient-failure shape a spaced retry must ride
+    /// out without parking the effect (D79).
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn fail_ingest_effect_acknowledgements(&self, effect_id: &str, times: u32) {
+        self.inner
+            .transient_ack_failures
+            .lock()
+            .unwrap()
+            .insert(smol_str::SmolStr::new(effect_id), times);
     }
     /// Fail the next bulk stream after `after` valid rows (Dreams/cache fault tests).
     #[doc(hidden)]
@@ -656,6 +674,7 @@ impl InMemoryStorage {
                     retain_legacy_identity: false,
                     claim: None,
                     attempts: 0,
+                    retry_at: None,
                 },
             );
         }
@@ -1031,7 +1050,7 @@ impl Storage for InMemoryStorage {
             .iter()
             .filter(|(_, row)| {
                 !row.acknowledged
-                    && row.attempts < max_attempts
+                    && row.retry_at.is_none_or(|at| at <= now)
                     && row.claim.as_ref().is_none_or(|(_, until)| *until <= now)
             })
             .map(|(id, _)| id.clone())
@@ -1041,6 +1060,11 @@ impl Storage for InMemoryStorage {
             return Ok(None);
         };
         let row = effects.get_mut(effect_id).expect("selected effect exists");
+        // D79: a parked effect that waited out its re-admission window starts
+        // a fresh round of attempts.
+        if row.attempts >= max_attempts {
+            row.attempts = 0;
+        }
         // Mirrors the Cypher claim: a row whose generation is missing while a
         // prior claim existed was delivered by a pre-generation command, so
         // its Redis marker can never be observed by the generation fence.
@@ -1101,6 +1125,21 @@ impl Storage for InMemoryStorage {
             return Err(StorageError::Backend(
                 "injected permanent acknowledgement failure".into(),
             ));
+        }
+        #[cfg(feature = "testing")]
+        if let Some(remaining) = self
+            .inner
+            .transient_ack_failures
+            .lock()
+            .unwrap()
+            .get_mut(effect_id)
+        {
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(StorageError::Backend(
+                    "injected transient acknowledgement failure".into(),
+                ));
+            }
         }
         let _gate = self.inner.mutation_gate.lock().unwrap();
         let mut effects = self.inner.ingest_effects.lock().unwrap();
@@ -1167,6 +1206,7 @@ impl Storage for InMemoryStorage {
         effect_id: &str,
         claim_token: &str,
         _error: &str,
+        retry: &crate::EffectRetryPolicy,
     ) -> Result<bool, StorageError> {
         let _gate = self.inner.mutation_gate.lock().unwrap();
         let mut effects = self.inner.ingest_effects.lock().unwrap();
@@ -1180,7 +1220,10 @@ impl Storage for InMemoryStorage {
         }
         row.claim = None;
         row.attempts = row.attempts.saturating_add(1);
-        Ok(i64::from(row.attempts) >= MAX_INGEST_EFFECT_ATTEMPTS)
+        let parked = i64::from(row.attempts) >= MAX_INGEST_EFFECT_ATTEMPTS;
+        row.retry_at =
+            Some(std::time::Instant::now() + retry.wait_after_failure(i64::from(row.attempts)));
+        Ok(parked)
     }
     async fn resume_parked_ingest_effects(&self, build: &str) -> Result<u32, StorageError> {
         let _gate = self.inner.mutation_gate.lock().unwrap();
@@ -1205,6 +1248,7 @@ impl Storage for InMemoryStorage {
             })
             .map(|row| {
                 row.attempts = 0;
+                row.retry_at = None;
                 1
             })
             .sum::<u32>();

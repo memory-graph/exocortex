@@ -2680,9 +2680,12 @@ impl Storage for FalkorStorage {
         effect_id: &str,
         claim_token: &str,
         error: &str,
+        retry: &crate::EffectRetryPolicy,
     ) -> Result<bool, StorageError> {
         // The graph holds a bounded diagnosis; the node log has the whole error.
         let error: String = error.chars().take(480).collect();
+        let retry_after_ms = i64::try_from(retry.retry_after.as_millis()).unwrap_or(i64::MAX);
+        let readmit_after_ms = i64::try_from(retry.readmit_after.as_millis()).unwrap_or(i64::MAX);
         let rows = self
             .run_template(
                 "ingest_effect_delivery_failed",
@@ -2691,6 +2694,8 @@ impl Storage for FalkorStorage {
                     "claim_token": claim_token,
                     "error": error,
                     "max_attempts": crate::MAX_INGEST_EFFECT_ATTEMPTS,
+                    "retry_after_ms": retry_after_ms,
+                    "readmit_after_ms": readmit_after_ms,
                 }),
                 false,
             )

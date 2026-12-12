@@ -1194,7 +1194,12 @@ async fn durable_post_ingest_effects_release_admission_and_drain_once() {
 // the owner's graph). The drainer must park it and keep draining.
 #[tokio::test]
 async fn poison_post_ingest_effect_parks_and_later_effects_still_drain() {
-    let base = server();
+    // D79: attempts are a minute apart in production; the poison parks within
+    // the test's budget under a short retry wait.
+    let base = server().with_ingest_effect_retry_policy(exocortex_storage::EffectRetryPolicy {
+        retry_after: std::time::Duration::from_millis(5),
+        readmit_after: std::time::Duration::from_secs(3600),
+    });
     let dreams = Arc::new(exocortex_dreams::DreamsEngine::new(
         base.storage.clone(),
         exocortex_dreams::trigger::DreamsTrigger {
@@ -2286,4 +2291,88 @@ fn wire_producer_kinds_map_exhaustively_to_the_kernel() {
             "wire value {unknown} fails closed"
         );
     }
+}
+
+/// D79: a deliverable effect whose first deliveries fail for a transient
+/// reason is retried after the retry wait and never parks.
+#[tokio::test]
+async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
+    let base = server().with_ingest_effect_retry_policy(exocortex_storage::EffectRetryPolicy {
+        retry_after: std::time::Duration::from_millis(10),
+        readmit_after: std::time::Duration::from_secs(3600),
+    });
+    let dreams = Arc::new(exocortex_dreams::DreamsEngine::new(
+        base.storage.clone(),
+        exocortex_dreams::trigger::DreamsTrigger {
+            memory_threshold: u32::MAX,
+            edge_threshold: u32::MAX,
+            age_floor_days: u32::MAX,
+            min_interval_hours: 0,
+        },
+        0.01,
+        0.05,
+        false,
+        "transient-effect".into(),
+    ));
+    let srv = Arc::new(base.with_dreams(dreams.clone()));
+    registered(&srv, 3).await;
+
+    let mut flaky = batch(vec![draft("flaky", "Fix", 1)]);
+    flaky.batch_id = "0000-flaky".into();
+    flaky.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
+    assert!(
+        srv.submit(tonic::Request::new(sign(flaky, [5; 32])))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+            > 0
+    );
+    let flaky_effect = srv.storage.pending_ingest_effects(10).await.unwrap()[0].clone();
+    assert!(flaky_effect.effect_id.contains("0000-flaky"));
+    // Every attempt but the last one before parking fails for a reason that
+    // goes away.
+    srv.storage.fail_ingest_effect_acknowledgements(
+        flaky_effect.effect_id.as_str(),
+        u32::try_from(exocortex_storage::MAX_INGEST_EFFECT_ATTEMPTS - 1).unwrap(),
+    );
+
+    let mut healthy = batch(vec![draft("healthy", "Fix", 1)]);
+    healthy.batch_id = "ffff-healthy".into();
+    healthy.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
+    assert!(
+        srv.submit(tonic::Request::new(sign(healthy, [5; 32])))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+            > 0
+    );
+
+    let drainer = tokio::spawn(srv.clone().run_post_ingest_effects());
+    let drained = exocortex_storage::IngestEffectBacklog {
+        pending: 0,
+        parked: 0,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while srv.storage.ingest_effect_backlog().await.unwrap() != drained
+            || !srv
+                .storage
+                .pending_ingest_effect_cleanups(10)
+                .await
+                .unwrap()
+                .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the transiently failing effect and the healthy one both deliver");
+    let memories: u32 = dreams
+        .counters
+        .iter()
+        .map(|entry| entry.memories_since_last_cycle)
+        .sum();
+    assert_eq!(memories, 2, "each effect was delivered exactly once");
+    drainer.abort();
 }

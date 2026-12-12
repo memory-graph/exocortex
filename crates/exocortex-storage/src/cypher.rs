@@ -928,7 +928,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
             MATCH (d:_IngestBatch)
             WHERE d.state = 'settled' AND d.effect_json IS NOT NULL
               AND d.effect_acknowledged = false
-              AND coalesce(d.effect_attempts, 0) < $max_attempts
+              AND (d.effect_retry_at_ms IS NULL OR d.effect_retry_at_ms <= timestamp())
             WITH d ORDER BY d.effect_id ASC LIMIT 1
             OPTIONAL MATCH (active:_IngestBatch)
             WHERE active.state = 'settled' AND active.effect_json IS NOT NULL
@@ -944,6 +944,8 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
                   AND d.effect_claim_until_ms IS NOT NULL) AS was_legacy
             SET d.effect_claim_token = $claim_token,
                 d.effect_claim_until_ms = timestamp() + $lease_ms,
+                d.effect_attempts = CASE WHEN coalesce(d.effect_attempts, 0) >= $max_attempts
+                    THEN 0 ELSE coalesce(d.effect_attempts, 0) END,
                 d.effect_delivery_generation = delivery_generation,
                 d.effect_cleanup_retain_identity =
                     coalesce(d.effect_cleanup_retain_identity, false)
@@ -1025,20 +1027,32 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
     });
 
     // D74: a failed delivery releases its claim at once and counts one
-    // attempt; the claim query skips an effect that has failed
-    // MAX_INGEST_EFFECT_ATTEMPTS times, so one undeliverable effect can
-    // never hold every later effect behind it. A new build resumes parked
-    // work (`ingest_effect_resume_parked` under the build marker).
+    // attempt, and an effect that keeps failing parks after
+    // MAX_INGEST_EFFECT_ATTEMPTS, so one undeliverable effect can never hold
+    // every later effect behind it. A new build resumes parked work
+    // (`ingest_effect_resume_parked` under the build marker).
+    // D79: the failure also records when the effect may be claimed again:
+    // the retry wait, or the longer re-admission wait once it has parked.
     reg!(Template {
         id: "ingest_effect_delivery_failed",
         read_only: false,
-        required_params: &["effect_id", "claim_token", "error", "max_attempts"],
+        required_params: &[
+            "effect_id",
+            "claim_token",
+            "error",
+            "max_attempts",
+            "retry_after_ms",
+            "readmit_after_ms",
+        ],
         cypher: r#"
             MATCH (d:_IngestBatch {effect_id: $effect_id})
             WHERE d.state = 'settled' AND d.effect_acknowledged = false
               AND d.effect_claim_token = $claim_token
             SET d.effect_attempts = coalesce(d.effect_attempts, 0) + 1,
-                d.effect_last_error = $error
+                d.effect_last_error = $error,
+                d.effect_retry_at_ms = timestamp() +
+                    CASE WHEN coalesce(d.effect_attempts, 0) + 1 >= $max_attempts
+                         THEN $readmit_after_ms ELSE $retry_after_ms END
             REMOVE d.effect_claim_token, d.effect_claim_until_ms
             RETURN coalesce(d.effect_attempts, 0) >= $max_attempts AS parked
         "#,
@@ -1053,6 +1067,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
             WHERE d.state = 'settled' AND d.effect_acknowledged = false
               AND coalesce(d.effect_attempts, 0) >= $max_attempts
             SET d.effect_attempts = 0
+            REMOVE d.effect_retry_at_ms
             RETURN count(d) AS resumed
         "#,
     });

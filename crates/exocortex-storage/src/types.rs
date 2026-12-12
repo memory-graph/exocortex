@@ -84,6 +84,44 @@ pub struct ClaimedPostIngestEffect {
 /// when a different build starts, so a shipped fix heals it.
 pub const MAX_INGEST_EFFECT_ATTEMPTS: i64 = 5;
 
+/// How long a failed post-ingest effect waits before it may be claimed
+/// again (D79). Before this, the attempts were spaced only by the drainer's
+/// backoff, so five attempts landed within seconds and a transient failure (a
+/// store restart mid-delivery, a reasoning read that outlived the client's
+/// response ceiling under load) parked a deliverable effect until the next
+/// release. The retry wait is longer than a store restart and a Dreams
+/// cycle; a parked effect is readmitted after its wait with a fresh round of
+/// attempts, so parking delays an effect instead of losing it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectRetryPolicy {
+    /// Wait after a failed attempt of an effect that is not parked yet.
+    pub retry_after: std::time::Duration,
+    /// Wait after the attempt that parks an effect, before it is admitted
+    /// again.
+    pub readmit_after: std::time::Duration,
+}
+
+impl Default for EffectRetryPolicy {
+    fn default() -> Self {
+        Self {
+            retry_after: std::time::Duration::from_secs(60),
+            readmit_after: std::time::Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+impl EffectRetryPolicy {
+    /// The wait that follows one failed delivery. `attempts_after` is the
+    /// effect's attempt count including that failure.
+    pub fn wait_after_failure(&self, attempts_after: i64) -> std::time::Duration {
+        if attempts_after >= MAX_INGEST_EFFECT_ATTEMPTS {
+            self.readmit_after
+        } else {
+            self.retry_after
+        }
+    }
+}
+
 /// D82: row count past which one compound batch can no longer be trusted to
 /// commit inside the falkordb client's 500 ms response ceiling (D58). The
 /// cost of a compound query grows faster than its row count: on FalkorDB
