@@ -4017,3 +4017,107 @@ itest!(reindex_sized_memory_pieces_stay_under_the_client_ceiling, {
         assert_eq!(vector.first().copied(), Some(expected), "the piece landed");
     }
 });
+
+// D87: a storage call that is cancelled while its query is in flight must
+// give its connection back. The store client hands every query a
+// connection from a pool of eight and only gets one back when the query
+// future runs to completion, so a caller dropped mid-query used to lose
+// one for good: eight cancelled calls and every later call waited forever,
+// with nothing in flight at the store and nothing logged (the 0.5.6 release
+// node hung that way on darwin, 250 effects into a drain of 709).
+itest!(a_cancelled_query_gives_its_connection_back, {
+    const EDGES: usize = 12_000;
+    const ENDPOINTS: usize = 128;
+    const IDS: usize = 1_500;
+    let s = connect_graph("cancel-safety", fresh_graph("cancel_safety")).await;
+    let kind = ontology().kind_id("RelatedTo").expect("pack kind");
+    let endpoints: Vec<Memory> = (0..ENDPOINTS)
+        .map(|index| mem(&format!("cancel-{index}"), 3, Visibility::Org))
+        .collect();
+    for chunk in endpoints.chunks(25) {
+        s.upsert_batch(chunk, &[]).await.expect("seed endpoints");
+    }
+    let edges: Vec<Relationship> = (0..EDGES)
+        .map(|index| {
+            numbered_rel(
+                endpoints[index % ENDPOINTS].id,
+                endpoints[(index * 7 + 3) % ENDPOINTS].id,
+                kind,
+                index,
+            )
+        })
+        .collect();
+    for chunk in edges.chunks(CHUNKED_COMMIT_ROWS) {
+        s.upsert_batch(&[], chunk).await.expect("seed edges");
+    }
+    let ids: Vec<RelationshipId> = edges[..IDS].iter().map(|row| row.id).collect();
+
+    // Calibrate: cancel half way through a read that is in flight.
+    let started = std::time::Instant::now();
+    let rows = s.get_relationships(&ids).await.expect("the read answers");
+    let whole = started.elapsed();
+    let half = whole / 2;
+    assert_eq!(rows.len(), IDS, "every requested relationship comes back");
+    assert!(
+        half >= StdDuration::from_millis(4),
+        "the read must be long enough to cancel mid-flight (took {whole:?})"
+    );
+    eprintln!("the calibration read took {whole:?}");
+    // More cancellations than the pool holds connections.
+    for attempt in 0..12 {
+        let read = s.get_relationships(&ids);
+        assert!(
+            tokio::time::timeout(half, read).await.is_err(),
+            "read {attempt} was still in flight and gets cancelled"
+        );
+    }
+    // What a cancelled caller left running still finishes, so give the
+    // store a moment before asking whether the pool answers again.
+    tokio::time::sleep(StdDuration::from_secs(5)).await;
+    let started = std::time::Instant::now();
+    let again = tokio::time::timeout(StdDuration::from_secs(20), s.get_relationships(&ids))
+        .await
+        .expect("the pool still answers after cancelled reads (D87)")
+        .expect("the read answers");
+    assert_eq!(again.len(), IDS);
+    eprintln!(
+        "cancelled reads cost nothing: the next read answered in {:?}",
+        started.elapsed()
+    );
+});
+
+// D87: reading must not open store connections of its own. The graph
+// handle used to be built afresh for every query, with an empty schema
+// cache, so the client re-read the labels and property keys, each over a
+// new connection, for nearly every row it parsed: about sixty connections
+// a second while a backlog drains, each one a blocking connect inside an
+// async worker.
+itest!(repeated_reads_reuse_the_graphs_schema_cache, {
+    const ROWS: usize = 64;
+    let s = connect_graph("schema-cache", fresh_graph("schema_cache")).await;
+    let rows: Vec<Memory> = (0..ROWS)
+        .map(|index| mem(&format!("schema-{index}"), 3, Visibility::Org))
+        .collect();
+    for chunk in rows.chunks(CHUNKED_COMMIT_ROWS) {
+        s.upsert_batch(chunk, &[]).await.expect("seed memories");
+    }
+    // The first read may fetch the schema.
+    s.get_memory(&rows[0].id)
+        .await
+        .expect("warm read")
+        .expect("row present");
+    let before = s.authenticated_connections().await.expect("auth count");
+    for row in &rows {
+        s.get_memory(&row.id)
+            .await
+            .expect("read")
+            .expect("row present");
+    }
+    let after = s.authenticated_connections().await.expect("auth count");
+    eprintln!("{ROWS} reads opened {} store connections", after - before);
+    assert!(
+        after - before <= 4,
+        "{ROWS} reads opened {} store connections; a kept schema cache should serve them (D87)",
+        after - before
+    );
+});

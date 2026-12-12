@@ -47,6 +47,10 @@ pub struct FalkorConfig {
 pub struct FalkorStorage {
     client: FalkorAsyncClient,
     graph: String,
+    /// D87: the graph handle every query clones, so its schema cache
+    /// (labels, property keys, relationship types) is read once instead of
+    /// once per query.
+    graph_handle: std::sync::Mutex<falkordb::AsyncGraph>,
     redis_client: redis::Client,
     /// D46: a reconnecting manager — the supervised store restarts in
     /// place and every consumer of this connection must follow it.
@@ -564,9 +568,11 @@ impl FalkorStorage {
             .get_connection_manager()
             .await
             .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let graph_handle = std::sync::Mutex::new(client.select_graph(cfg.graph_name.as_str()));
         let mut this = Self {
             client,
             graph: cfg.graph_name,
+            graph_handle,
             redis_client,
             redis,
             node_id: cfg.node_id,
@@ -1271,7 +1277,6 @@ impl FalkorStorage {
                 text
             }
         };
-        let mut graph = self.client.select_graph(self.graph.clone());
         let ordered_lsn = if t.read_only
             || template_id.starts_with("integration_")
             || matches!(
@@ -1288,19 +1293,9 @@ impl FalkorStorage {
         if ordered_lsn.is_some() {
             cypher_text = format!("{}{cypher_text}", crate::cypher::ORDERED_COMMIT_LSN_GUARD);
         }
-        let mut builder = if t.read_only {
-            graph.ro_query(cypher_text.as_str())
-        } else {
-            graph.query(cypher_text.as_str())
-        };
-        if !map.is_empty() {
-            builder = builder.with_params(&map);
-        }
-        let result = builder
-            .execute()
-            .await
-            .map_err(|e| StorageError::Backend(format!("{}: {e}", t.id)))?;
-        let rows = result.data.collect::<Vec<_>>();
+        let rows = self
+            .run_graph_query(t.read_only, cypher_text, map, t.id)
+            .await?;
         if let Some(lsn) = ordered_lsn.filter(|_| rows.is_empty()) {
             return Err(StorageError::Backend(format!(
                 "mutation LSN {lsn} lost graph commit ordering"
@@ -1852,13 +1847,92 @@ impl FalkorStorage {
         let text =
             format!("CYPHER {prefix} WITH 1 AS __atomic_step\n{body}\nRETURN 1 AS committed");
         log_compound_batch("atomic_parts", parts.len(), text.len());
-        let mut graph = self.client.select_graph(self.graph.clone());
-        let result = graph
-            .query(text.as_str())
-            .execute()
+        let rows = self
+            .run_graph_query(false, text, HashMap::new(), "atomic mutation failed")
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    /// How many connections the store has authenticated since it started
+    /// (integration tests only, D87): every new store client connection
+    /// authenticates once, so the count is the connection churn.
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub async fn authenticated_connections(&self) -> Result<u64, StorageError> {
+        let mut redis = self.redis.clone();
+        let info: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut redis)
             .await
-            .map_err(|e| StorageError::Backend(format!("atomic mutation failed: {e}")))?;
-        Ok(result.data.count() > 0)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        Ok(info
+            .lines()
+            .find_map(|line| line.strip_prefix("cmdstat_auth:calls="))
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|calls| calls.trim().parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// D87: run one graph query to completion and collect its rows.
+    ///
+    /// The store client lends a query one of eight pooled connections and
+    /// gets it back only when the query future runs to completion, so a
+    /// caller dropped mid-query (a Dreams cycle whose lease renewal fails,
+    /// an event stream its reader closes) used to lose the connection for
+    /// good. After eight, every later call waited forever, with nothing in
+    /// flight at the store and nothing logged: the 0.5.6 node hung that way
+    /// on darwin a few minutes into draining the real backlog. So the query
+    /// runs on a task of its own, which the store answers whether or not
+    /// its caller is still waiting.
+    ///
+    /// The handle is cloned from one kept for the storage's life, so the
+    /// schema cache carries over. A fresh handle per query made the client
+    /// re-read the labels, property keys and relationship types, each over
+    /// a new connection of its own, for nearly every query: about sixty
+    /// connections a second while a backlog drains.
+    async fn run_graph_query(
+        &self,
+        read_only: bool,
+        text: String,
+        params: HashMap<String, String>,
+        what: &str,
+    ) -> Result<Vec<Vec<FalkorValue>>, StorageError> {
+        let graph = self
+            .graph_handle
+            .lock()
+            .expect("graph handle mutex")
+            .clone();
+        let joined = tokio::spawn(async move {
+            let mut graph = graph;
+            let result = {
+                let mut builder = if read_only {
+                    graph.ro_query(text.as_str())
+                } else {
+                    graph.query(text.as_str())
+                };
+                if !params.is_empty() {
+                    builder = builder.with_params(&params);
+                }
+                builder.execute().await
+            };
+            let outcome = result.map(|result| result.data.collect::<Vec<_>>());
+            (outcome, graph)
+        });
+        let (rows, used) = match joined.await {
+            Ok((Ok(rows), used)) => (rows, used),
+            Ok((Err(error), _)) => {
+                return Err(StorageError::Backend(format!("{what}: {error}")));
+            }
+            Err(error) => {
+                return Err(StorageError::Backend(format!(
+                    "{what}: the query task ended before the store answered: {error}"
+                )));
+            }
+        };
+        // The handle comes back with whatever schema the query had to
+        // refresh, so the next query starts from it.
+        *self.graph_handle.lock().expect("graph handle mutex") = used;
+        Ok(rows)
     }
 
     /// Allocate a contiguous block of `n` LSNs. Allocation may leave a gap
@@ -2195,13 +2269,10 @@ impl FalkorStorage {
         let body = bodies.join("\nWITH 1 AS __batch_step\n");
         let text = format!("CYPHER {prefix} WITH 1 AS __batch_step\n{body}\nRETURN 1 AS committed");
         log_compound_batch("upsert_batch", parts.len(), text.len());
-        let mut graph = self.client.select_graph(self.graph.clone());
-        let result = graph
-            .query(text.as_str())
-            .execute()
-            .await
-            .map_err(|e| StorageError::Backend(format!("atomic batch failed: {e}")))?;
-        let query_committed = result.data.count() > 0;
+        let rows = self
+            .run_graph_query(false, text, HashMap::new(), "atomic batch failed")
+            .await?;
+        let query_committed = !rows.is_empty();
         if !query_committed {
             if import_key.is_some() {
                 return Ok(None);
@@ -4376,13 +4447,10 @@ impl Storage for FalkorStorage {
             "CYPHER {prefix} WITH 1 AS __delete_step\n{}\nRETURN 1 AS committed",
             bodies.join("\nWITH 1 AS __delete_step\n")
         );
-        let mut graph = self.client.select_graph(self.graph.clone());
-        let result = graph
-            .query(text.as_str())
-            .execute()
-            .await
-            .map_err(|e| StorageError::Backend(format!("atomic fenced delete failed: {e}")))?;
-        if result.data.count() == 0 {
+        let rows = self
+            .run_graph_query(false, text, HashMap::new(), "atomic fenced delete failed")
+            .await?;
+        if rows.is_empty() {
             return Err(StorageError::FencedWriteRejected {
                 lease_epoch: lease.epoch,
             });
