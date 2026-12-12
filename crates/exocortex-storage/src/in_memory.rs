@@ -67,6 +67,7 @@ struct InMemoryInner {
     batch_reads: AtomicU64,
     fail_next_batch_read: AtomicBool,
     fail_next_ingest_commit: AtomicBool,
+    fail_idempotent_batch_at: AtomicU64,
     #[cfg(feature = "testing")]
     fail_next_ingest_cleanup: AtomicBool,
     #[cfg(feature = "testing")]
@@ -205,6 +206,7 @@ impl InMemoryStorage {
                 batch_reads: Default::default(),
                 fail_next_batch_read: AtomicBool::new(false),
                 fail_next_ingest_commit: AtomicBool::new(false),
+                fail_idempotent_batch_at: AtomicU64::new(0),
                 #[cfg(feature = "testing")]
                 fail_next_ingest_cleanup: AtomicBool::new(false),
                 #[cfg(feature = "testing")]
@@ -247,6 +249,15 @@ impl InMemoryStorage {
         self.inner
             .fail_next_ingest_commit
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Fail the Nth `upsert_batch_once` call from now, once, so a writer that
+    /// commits in chunks can be interrupted between two of its commits (D82).
+    #[doc(hidden)]
+    pub fn fail_idempotent_batch_at(&self, call: u64) {
+        self.inner
+            .fail_idempotent_batch_at
+            .store(call, Ordering::SeqCst);
     }
     /// Inject one cleanup-completion failure after external reclamation.
     #[doc(hidden)]
@@ -757,6 +768,17 @@ impl Storage for InMemoryStorage {
         ms: &[Memory],
         rs: &[Relationship],
     ) -> Result<bool, StorageError> {
+        let nth = self.inner.fail_idempotent_batch_at.load(Ordering::SeqCst);
+        if nth > 0 {
+            self.inner
+                .fail_idempotent_batch_at
+                .store(nth - 1, Ordering::SeqCst);
+            if nth == 1 {
+                return Err(StorageError::Backend(
+                    "injected idempotent batch failure".into(),
+                ));
+            }
+        }
         let (records, invalidations) = {
             let _gate = self.inner.mutation_gate.lock().unwrap();
             let mut imports = self.inner.governed_imports.lock().unwrap();
@@ -773,6 +795,14 @@ impl Storage for InMemoryStorage {
             let _ = self.feed.send(invalidation);
         }
         Ok(true)
+    }
+    async fn operation_key_applied(&self, operation_key: &str) -> Result<bool, StorageError> {
+        Ok(self
+            .inner
+            .governed_imports
+            .lock()
+            .unwrap()
+            .contains(operation_key))
     }
     async fn delete_memory(&self, id: &MemoryId) -> Result<CommitRecord, StorageError> {
         let record = {

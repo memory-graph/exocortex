@@ -18,7 +18,7 @@ use exocortex_storage::{
     AuditEvent, CypherQuery, DiscoveryAcceptance, DiscoveryProposal, DiscoveryRecord, FalkorConfig,
     FalkorStorage, IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta,
     Invalidation, LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, Storage,
-    StorageError, TraversalSpec, VisibilityContext, MAX_COMPOUND_BATCH_ROWS,
+    StorageError, TraversalSpec, VisibilityContext, CHUNKED_COMMIT_ROWS, MAX_COMPOUND_BATCH_ROWS,
     MAX_INGEST_EFFECT_ATTEMPTS,
 };
 use futures::StreamExt;
@@ -3637,6 +3637,12 @@ itest!(
                 .await,
             Err(StorageError::BatchTooLarge { .. })
         ));
+        assert!(
+            !s.operation_key_applied("reasoning:oversized")
+                .await
+                .expect("read the marker"),
+            "a refused batch leaves its operation key unapplied"
+        );
         assert!(s
             .upsert_batch_once("reasoning:oversized", &[], &rows(3))
             .await
@@ -3645,6 +3651,16 @@ itest!(
             s.get_relationships(&ids(3)).await.expect("read back").len(),
             3
         );
+        assert!(
+            s.operation_key_applied("reasoning:oversized")
+                .await
+                .expect("read the marker"),
+            "an applied key reads applied, so a chunked writer can gate on it (D82)"
+        );
+        assert!(!s
+            .operation_key_applied("reasoning:never-applied")
+            .await
+            .expect("read the marker"));
         assert!(!s
             .upsert_batch_once("reasoning:oversized", &[], &rows(3))
             .await
@@ -3685,6 +3701,61 @@ async fn indexed_labels(s: &FalkorStorage) -> Vec<serde_json::Value> {
     .expect("list the graph's indexes")
     .rows
 }
+
+itest!(
+    two_thousand_rows_commit_in_bounded_chunks_under_the_client_ceiling,
+    {
+        // D82: the timing bound at the seam, in the D56 style. A writer that
+        // commits in chunks hands the store CHUNKED_COMMIT_ROWS at a time, and
+        // 2,000 rows must go in with no single commit near the falkordb
+        // client's 500 ms response ceiling. The same rows as one compound
+        // query took 4.56 s on Linux and killed the bundled darwin store.
+        const ROWS: usize = 2_000;
+        const ENDPOINTS: usize = 128;
+        let s = connect_graph("chunked-write-back", fresh_graph("chunked_write_back")).await;
+        let kind = ontology().kind_id("RelatedTo").expect("pack kind");
+        let endpoints: Vec<Memory> = (0..ENDPOINTS)
+            .map(|index| mem(&format!("chunked-{index}"), 3, Visibility::Org))
+            .collect();
+        for chunk in endpoints.chunks(25) {
+            s.upsert_batch(chunk, &[]).await.expect("seed endpoints");
+        }
+        let rows: Vec<Relationship> = (0..ROWS)
+            .map(|index| {
+                numbered_rel(
+                    endpoints[index % ENDPOINTS].id,
+                    endpoints[(index * 7 + 3) % ENDPOINTS].id,
+                    kind,
+                    index,
+                )
+            })
+            .collect();
+        let mut slowest = StdDuration::ZERO;
+        let mut commits = 0;
+        for (index, chunk) in rows.chunks(CHUNKED_COMMIT_ROWS).enumerate() {
+            let started = std::time::Instant::now();
+            assert!(
+                s.upsert_batch_once(&format!("reasoning:chunked:{index}"), &[], chunk)
+                    .await
+                    .expect("the chunk commits"),
+                "chunk {index} is fresh"
+            );
+            slowest = slowest.max(started.elapsed());
+            commits += 1;
+        }
+        assert_eq!(commits, ROWS.div_ceil(CHUNKED_COMMIT_ROWS));
+        assert!(
+            slowest < StdDuration::from_millis(200),
+            "the slowest commit took {slowest:?}; a chunked commit has regressed past the bound (D82)"
+        );
+        eprintln!("chunked commits: {commits}, slowest {slowest:?}");
+        let ids: Vec<RelationshipId> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(
+            s.get_relationships(&ids).await.expect("read back").len(),
+            ROWS
+        );
+    }
+);
 
 itest!(connect_ensures_the_relationship_assertion_id_index_once, {
     // D82: the batch relationship body looks its assertion up by id once per

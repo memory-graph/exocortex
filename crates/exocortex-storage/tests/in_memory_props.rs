@@ -126,8 +126,30 @@ async fn stable_operation_key_appends_derived_batch_once() {
     );
     assert_ne!(first.unwrap(), second.unwrap(), "exactly one racer commits");
     assert_eq!(storage.relationship_history(&relationship.id).len(), 1);
+    assert!(
+        !storage
+            .operation_key_applied("reasoning:no-output")
+            .await
+            .unwrap(),
+        "an unused key reads unapplied (D82)"
+    );
     assert!(storage
         .upsert_batch_once("reasoning:no-output", &[], &[])
+        .await
+        .unwrap());
+    assert!(
+        storage
+            .operation_key_applied("reasoning:no-output")
+            .await
+            .unwrap(),
+        "an applied key reads applied, so a chunked writer can gate on it"
+    );
+    assert!(storage
+        .operation_key_applied("reasoning:effect-1")
+        .await
+        .unwrap());
+    assert!(!storage
+        .operation_key_applied("reasoning:never-applied")
         .await
         .unwrap());
     assert!(!storage

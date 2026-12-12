@@ -174,3 +174,41 @@ fn external_entity_identity_is_deterministic_and_domain_separated() {
     // mapping_version deliberately does NOT fork the join point — the
     // row is the same row (documented contract; callers never pass it).
 }
+
+/// D82: a write-back commit's at-most-once key is its content. The same
+/// rows in the same order converge; another row, count or order diverges;
+/// and a run never shares an identity with one of its own rows.
+#[test]
+fn relationship_run_identity_is_content_and_order_sensitive() {
+    use exocortex_kernel::{kinds, MemoryId, RelationshipId};
+    let a = RelationshipId::derive(MemoryId([1; 16]), kinds::SOLVES, MemoryId([2; 16]), None);
+    let b = RelationshipId::derive(MemoryId([3; 16]), kinds::SOLVES, MemoryId([4; 16]), None);
+
+    assert_eq!(
+        RelationshipId::derive_run(&[a, b]),
+        RelationshipId::derive_run(&[a, b]),
+        "the same rows converge"
+    );
+    assert_ne!(
+        RelationshipId::derive_run(&[a, b]),
+        RelationshipId::derive_run(&[b, a]),
+        "order forks identity"
+    );
+    assert_ne!(
+        RelationshipId::derive_run(&[a, b]),
+        RelationshipId::derive_run(&[a]),
+        "count forks identity"
+    );
+    assert_ne!(
+        RelationshipId::derive_run(&[a, b]),
+        RelationshipId::derive_run(&[a, a]),
+        "content forks identity"
+    );
+    assert_ne!(
+        RelationshipId::derive_run(&[a]),
+        a,
+        "a one-row run is not the row's own id"
+    );
+    assert_eq!(a.to_hex().len(), 32);
+    assert_eq!(a.to_hex(), RelationshipId(a.0).to_hex());
+}

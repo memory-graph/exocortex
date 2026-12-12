@@ -741,6 +741,19 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // D82: the read half of a governed import's marker. A writer that
+    // applies one derived set in several commits asks this before the first
+    // one, so a settled key never derives again.
+    reg!(Template {
+        id: "governed_import_applied",
+        read_only: true,
+        required_params: &["operation_key"],
+        cypher: r#"
+            MATCH (i:_GovernedImport {key: $operation_key})
+            RETURN i.applied
+        "#,
+    });
+
     reg!(Template {
         id: "idempotent_batch_publication_release",
         read_only: false,

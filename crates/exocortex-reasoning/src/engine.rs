@@ -3,9 +3,10 @@
 //! `Provenance::Derived`, and R6 (`reverse_solves`) as a Steel program.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use exocortex_kernel::{Memory, MemoryId, Provenance, Relationship, RelationshipId};
-use exocortex_storage::{Storage, StorageError};
+use exocortex_kernel::{Memory, MemoryId, Ontology, Provenance, Relationship, RelationshipId};
+use exocortex_storage::{Storage, StorageError, CHUNKED_COMMIT_ROWS};
 use tokio::sync::mpsc;
 use tracing::{instrument, warn};
 
@@ -13,7 +14,34 @@ use crate::rules::{self, Edge, EntityFact, TagFact};
 
 const MAX_REASONING_NODES: usize = 512;
 const MAX_REASONING_EDGES: usize = 4096;
-const MAX_DERIVED_RELATIONSHIPS: usize = 10_000;
+/// D82: the largest number of relationships one rule class may derive in one
+/// pass. The classes are the two affinity rules (R7 and R9) together and
+/// every other rule together; a class over the budget is logged and counted
+/// instead of written, because a derivation that large says the neighborhood
+/// is too dense for the rule to mean anything. At 10,000 this cap let one
+/// pass hand the store a single compound query of about 10,000 bodies, which
+/// crash-looped the owner's store (D82).
+const MAX_DERIVED_RELATIONSHIPS: usize = 2_000;
+/// Raw affinity pair facts (one fact per shared tag or entity) one pass
+/// folds into per-pair counts. A bound on the fold's work, not on what is
+/// written; the write-back budget is `MAX_DERIVED_RELATIONSHIPS`.
+const MAX_AFFINITY_FACTS: usize = 10_000;
+
+/// What one write-back pass did (D82).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WriteBackReport {
+    /// Rows this pass committed. A commit the store had already applied
+    /// counts zero.
+    pub committed_rows: usize,
+    /// Rows a rule class derived past the budget. Nothing from such a class
+    /// is written.
+    pub skipped_rows: usize,
+    /// Commits the pass issued, each at most `exocortex_storage::CHUNKED_COMMIT_ROWS`
+    /// rows once inverse companions are counted.
+    pub commits: u32,
+    /// How long the slowest single commit took, start to reply.
+    pub slowest_commit: Duration,
+}
 
 /// Queued reasoning work.
 pub enum ReasoningWork {
@@ -52,6 +80,7 @@ pub struct ReasoningEngine<S: Storage> {
     tx_work: mpsc::Sender<ReasoningWork>,
     rx_work: tokio::sync::Mutex<mpsc::Receiver<ReasoningWork>>,
     k_hop: u8,
+    last_write_back: std::sync::Mutex<Option<WriteBackReport>>,
 }
 
 impl<S: Storage + 'static> ReasoningEngine<S> {
@@ -64,7 +93,18 @@ impl<S: Storage + 'static> ReasoningEngine<S> {
             tx_work: tx,
             rx_work: tokio::sync::Mutex::new(rx),
             k_hop,
+            last_write_back: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The most recent write-back pass and what it did (D82): how many rows
+    /// it committed, how many a rule class derived past the budget, how
+    /// many commits it took, and how long the slowest one ran.
+    pub fn last_write_back(&self) -> Option<WriteBackReport> {
+        *self
+            .last_write_back
+            .lock()
+            .expect("write-back report mutex")
     }
 
     /// Enqueue work; overflow is observable, never silent (R-L7).
@@ -319,8 +359,8 @@ impl<S: Storage + 'static> ReasoningEngine<S> {
 
         let mut derived = rules::evaluate(edges, entities, tags, memories);
         let before = derived.co_occurrence_affinity.len() + derived.similar_tags_affinity.len();
-        if before > MAX_DERIVED_RELATIONSHIPS {
-            let scale = MAX_DERIVED_RELATIONSHIPS as f64 / before as f64;
+        if before > MAX_AFFINITY_FACTS {
+            let scale = MAX_AFFINITY_FACTS as f64 / before as f64;
             let keep = |v: &mut Vec<(MemoryId, MemoryId)>| {
                 let n = ((v.len() as f64) * scale).ceil() as usize;
                 v.truncate(n.min(v.len()));
@@ -328,7 +368,7 @@ impl<S: Storage + 'static> ReasoningEngine<S> {
             keep(&mut derived.co_occurrence_affinity);
             keep(&mut derived.similar_tags_affinity);
             metrics::counter!("exocortex_reasoning_derived_pairs_capped_total")
-                .increment((before - MAX_DERIVED_RELATIONSHIPS) as u64);
+                .increment((before - MAX_AFFINITY_FACTS) as u64);
         }
         self.write_back(derived, &memory_rows, &relationship_rows, operation_key)
             .await
@@ -340,6 +380,15 @@ impl<S: Storage + 'static> ReasoningEngine<S> {
         operation_key: Option<&str>,
     ) -> Result<(), StorageError> {
         let cohort_key = operation_key.map(|key| durable_cohort_key(key, ms));
+        // D82: a settled effect never derives again, not even from graph
+        // state that arrived after it settled. The pass asks before its
+        // first read, so a replayed delivery costs one point lookup.
+        if let Some(key) = &cohort_key {
+            if self.storage.operation_key_applied(key).await? {
+                metrics::counter!("exocortex_reasoning_settled_replays_total").increment(1);
+                return Ok(());
+            }
+        }
         self.try_k_hop_reason(ms, 3, cohort_key.as_deref()).await
     }
 
@@ -540,48 +589,137 @@ impl<S: Storage + 'static> ReasoningEngine<S> {
             }
         }
 
-        new_rels.sort_by_key(|relationship| relationship.id);
-        new_rels.dedup_by_key(|relationship| relationship.id);
-        if new_rels.len() > MAX_DERIVED_RELATIONSHIPS {
-            let dropped = new_rels.len() - MAX_DERIVED_RELATIONSHIPS;
-            new_rels.truncate(MAX_DERIVED_RELATIONSHIPS);
-            metrics::counter!("exocortex_reasoning_derived_pairs_capped_total")
-                .increment(dropped as u64);
+        // D82: the affinity rules (R7 and R9) are one class and every other
+        // rule is the other. Each class is written whole or not at all: a
+        // class past the budget is logged and counted instead of truncated,
+        // because an arbitrary subset of a derivation carries no meaning.
+        let mut core = Vec::with_capacity(new_rels.len());
+        let mut affinity = Vec::new();
+        for relationship in new_rels {
+            let is_affinity = matches!(
+                &relationship.provenance,
+                Provenance::Derived { rule_id, .. }
+                    if rule_id.as_str() == "R7" || rule_id.as_str() == "R9"
+            );
+            if is_affinity {
+                affinity.push(relationship);
+            } else {
+                core.push(relationship);
+            }
         }
+        core.sort_by_key(|relationship| relationship.id);
+        core.dedup_by_key(|relationship| relationship.id);
+        affinity.sort_by_key(|relationship| relationship.id);
+        affinity.dedup_by_key(|relationship| relationship.id);
 
-        if new_rels.is_empty() && operation_key.is_none() {
+        let mut report = WriteBackReport::default();
+        let mut rows = Vec::with_capacity(core.len() + affinity.len());
+        for (class, derived) in [("core", core), ("affinity", affinity)] {
+            if derived.len() > MAX_DERIVED_RELATIONSHIPS {
+                metrics::counter!("exocortex_reasoning_write_back_skipped_rows_total")
+                    .increment(derived.len() as u64);
+                warn!(
+                    class,
+                    rows = derived.len(),
+                    budget = MAX_DERIVED_RELATIONSHIPS,
+                    "derived set exceeds the write-back budget; nothing from it is written"
+                );
+                report.skipped_rows += derived.len();
+                continue;
+            }
+            rows.extend(derived);
+        }
+        rows.sort_by_key(|relationship| relationship.id);
+
+        if rows.is_empty() && operation_key.is_none() {
             return Ok(());
         }
-        // Idempotency resolves every bounded candidate in one storage batch,
+        // Idempotency resolves every kept candidate in one storage read,
         // never one backend round trip per derived relationship.
-        let candidate_ids = new_rels
-            .iter()
-            .map(|relationship| relationship.id)
-            .collect::<Vec<_>>();
-        let existing = self
-            .storage
-            .get_relationships(&candidate_ids)
-            .await?
-            .into_iter()
-            .map(|relationship| relationship.id)
-            .collect::<std::collections::HashSet<_>>();
-        let fresh = new_rels
+        let existing = if rows.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            let candidate_ids = rows
+                .iter()
+                .map(|relationship| relationship.id)
+                .collect::<Vec<_>>();
+            self.storage
+                .get_relationships(&candidate_ids)
+                .await?
+                .into_iter()
+                .map(|relationship| relationship.id)
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let fresh = rows
             .into_iter()
             .filter(|relationship| !existing.contains(&relationship.id))
             .collect::<Vec<_>>();
-        if let Some(operation_key) = operation_key {
-            let committed = self
-                .storage
-                .upsert_batch_once(operation_key, &[], &fresh)
-                .await?;
-            if committed && !fresh.is_empty() {
-                metrics::counter!("exocortex_rules_executed_total", "engine" => "crepe")
-                    .increment(fresh.len() as u64);
+        self.commit_write_back(&fresh, operation_key, &ontology, &mut report)
+            .await?;
+        *self
+            .last_write_back
+            .lock()
+            .expect("write-back report mutex") = Some(report);
+        Ok(())
+    }
+
+    /// D82: commit the fresh rows in small batches, each its own atomic store
+    /// transaction. A durable pass keys every commit by its content, so a
+    /// replay of an applied commit is a no-op, and settles the pass under
+    /// its own operation key once every commit is in. An interrupted pass
+    /// is resumed by the next attempt: the rows already committed are no
+    /// longer fresh, and the pass key is still unapplied.
+    async fn commit_write_back(
+        &self,
+        fresh: &[Relationship],
+        operation_key: Option<&str>,
+        ontology: &Ontology,
+        report: &mut WriteBackReport,
+    ) -> Result<(), StorageError> {
+        let mut start = 0;
+        while start < fresh.len() {
+            let mut end = start;
+            let mut rows = 0;
+            while end < fresh.len() {
+                let weight = 1 + usize::from(
+                    exocortex_kernel::materialize_inverse(ontology, &fresh[end]).is_some(),
+                );
+                if end > start && rows + weight > CHUNKED_COMMIT_ROWS {
+                    break;
+                }
+                rows += weight;
+                end += 1;
             }
-        } else if !fresh.is_empty() {
-            self.storage.upsert_batch(&[], &fresh).await?;
+            let chunk = &fresh[start..end];
+            let started = Instant::now();
+            let committed = match operation_key {
+                Some(key) => {
+                    let run: Vec<RelationshipId> =
+                        chunk.iter().map(|relationship| relationship.id).collect();
+                    let chunk_key =
+                        format!("{key}:wb:{}", RelationshipId::derive_run(&run).to_hex());
+                    self.storage
+                        .upsert_batch_once(&chunk_key, &[], chunk)
+                        .await?
+                }
+                None => {
+                    self.storage.upsert_batch(&[], chunk).await?;
+                    true
+                }
+            };
+            report.commits += 1;
+            report.slowest_commit = report.slowest_commit.max(started.elapsed());
+            if committed {
+                report.committed_rows += chunk.len();
+            }
+            start = end;
+        }
+        if let Some(key) = operation_key {
+            self.storage.upsert_batch_once(key, &[], &[]).await?;
+        }
+        if report.committed_rows > 0 {
             metrics::counter!("exocortex_rules_executed_total", "engine" => "crepe")
-                .increment(fresh.len() as u64);
+                .increment(report.committed_rows as u64);
         }
         Ok(())
     }

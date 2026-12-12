@@ -29,7 +29,7 @@ pub use types::{
     DiscoveryProposal, DiscoveryRecord, Embedding, FencedBatchCommit, FencedRestore, GraphSnapshot,
     IngestBatchKey, IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta, Invalidation,
     LeaseKey, MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, ResultSet, SettledIngestBatch,
-    StorageBackendId, StorageCapabilities, TraversalSpec, VisibilityContext,
+    StorageBackendId, StorageCapabilities, TraversalSpec, VisibilityContext, CHUNKED_COMMIT_ROWS,
     CLIENT_SAFE_BATCH_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS,
 };
 

@@ -2525,6 +2525,20 @@ impl Storage for FalkorStorage {
         Ok(committed)
     }
 
+    async fn operation_key_applied(&self, operation_key: &str) -> Result<bool, StorageError> {
+        let rows = self
+            .run_template(
+                "governed_import_applied",
+                &serde_json::json!({ "operation_key": operation_key }),
+                true,
+            )
+            .await?;
+        Ok(matches!(
+            rows.first().and_then(|row| row.first()),
+            Some(FalkorValue::Bool(true))
+        ))
+    }
+
     async fn commit_ingest_batch(
         &self,
         key: &IngestBatchKey,

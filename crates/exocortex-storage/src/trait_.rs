@@ -124,6 +124,14 @@ pub trait Storage: Send + Sync + 'static {
             "idempotent governed import unsupported".into(),
         ))
     }
+    /// Whether `upsert_batch_once` already applied this operation key.
+    /// A writer that applies one derived set in several commits asks this
+    /// first, so a settled key never derives again from later graph state
+    /// (D82). Adapters without governed imports answer `false`.
+    async fn operation_key_applied(&self, operation_key: &str) -> crate::Result<bool> {
+        let _ = operation_key;
+        Ok(false)
+    }
     /// Soft-delete a memory: close `valid_until`, never remove the node.
     async fn delete_memory(&self, id: &MemoryId) -> crate::Result<CommitRecord>;
     /// Upsert one relationship row (DELETE-then-CREATE, R-S2).

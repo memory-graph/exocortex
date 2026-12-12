@@ -175,60 +175,53 @@ async fn small_reasoning_update_never_scans_the_full_store() {
     );
 }
 
-#[tokio::test]
-async fn session_cohort_is_evaluated_once_with_batched_existence_and_total_cap() {
-    use futures::StreamExt as _;
-
-    let onto = ontology();
-    let storage = InMemoryStorage::new(onto.clone());
+/// A conversation with `count` member memories, each in the session.
+async fn session_with_members(count: usize) -> (InMemoryStorage, Vec<Memory>) {
+    let storage = InMemoryStorage::new(ontology());
     let session = mem(
         exocortex_pack_dev_v1::MemoryType::Conversation.id(),
         &[],
         &[],
     );
-    let members = (0..145)
+    let members = (0..count)
         .map(|_| mem(exocortex_pack_dev_v1::MemoryType::General.id(), &[], &[]))
         .collect::<Vec<_>>();
     let edges = members
         .iter()
-        .map(|memory| Relationship {
-            id: RelationshipId::derive(
-                memory.id,
-                exocortex_kernel::kinds::IN_SESSION,
-                session.id,
-                None,
-            ),
-            kind: exocortex_kernel::kinds::IN_SESSION,
-            from: memory.id,
-            to: session.id,
-            visibility: Visibility::Org,
-            provenance: Provenance::Asserted {
-                author: "t".into(),
-                producer_kind: None,
-            },
-            properties: exocortex_kernel::RelationshipProperties {
-                strength: 1.0,
-                confidence: 1.0,
-                context: None,
-                evidence_count: 1,
-                success_rate: None,
-                validation_count: 0,
-                counter_evidence_count: 0,
-                last_validated: chrono::Utc::now(),
-            },
-            description: None,
-            bidirectional: false,
-            valid_from: chrono::Utc::now(),
-            valid_until: None,
-            recorded_at: chrono::Utc::now(),
-            invalidated_by: None,
-            lsn: LSN::new_local(0),
-        })
+        .map(|memory| asserted_edge(memory.id, session.id, exocortex_kernel::kinds::IN_SESSION))
         .collect::<Vec<_>>();
     let mut memories = Vec::with_capacity(members.len() + 1);
     memories.push(session);
     memories.extend(members.iter().cloned());
     storage.upsert_batch(&memories, &edges).await.unwrap();
+    (storage, members)
+}
+
+/// Every derived row the storage holds that one rule produced.
+async fn derived_rows(storage: &InMemoryStorage, rule: &str) -> Vec<Relationship> {
+    use futures::StreamExt as _;
+    storage
+        .stream_all_relationships()
+        .await
+        .filter_map(|row| async move { row.ok() })
+        .filter(|relationship| {
+            std::future::ready(matches!(
+                &relationship.provenance,
+                Provenance::Derived { rule_id, .. } if rule_id == rule
+            ))
+        })
+        .collect()
+        .await
+}
+
+/// D82: a session inside the budget is one bounded evaluation, one batched
+/// existence read, and as many small commits as its cohort rows need. The
+/// pass used to send every row in one compound query.
+#[tokio::test]
+async fn session_cohort_is_evaluated_once_with_batched_existence_and_chunked_commits() {
+    const MEMBERS: usize = 40;
+    const PAIRS: usize = MEMBERS * (MEMBERS - 1) / 2;
+    let (storage, members) = session_with_members(MEMBERS).await;
     storage.take_read_counts();
     storage.reasoning_query_counts();
 
@@ -254,22 +247,191 @@ async fn session_cohort_is_evaluated_once_with_batched_existence_and_total_cap()
         frontier_reads <= 3,
         "the entire session must be one bounded k-hop evaluation, got {frontier_reads}"
     );
-    let derived_d6 = storage
-        .stream_all_relationships()
+    assert_eq!(derived_rows(&storage, "D6").await.len(), PAIRS);
+    let report = engine
+        .last_write_back()
+        .expect("the pass reports what it did");
+    assert_eq!(report.skipped_rows, 0);
+    assert_eq!(report.committed_rows, PAIRS);
+    // RelatedTo carries no inverse companion, so a commit is 64 rows.
+    let expected_commits = PAIRS.div_ceil(exocortex_storage::CHUNKED_COMMIT_ROWS);
+    assert_eq!(report.commits, expected_commits as u32);
+}
+
+/// D82: a rule class that derives past the budget is logged and counted, and
+/// nothing from it is written, not an arbitrary slice. Before, the set was
+/// truncated to 10,000 rows and sent as one compound query that could kill
+/// the store. The effect still settles, so a replay never derives again.
+#[tokio::test]
+async fn oversized_derived_class_is_counted_instead_of_written() {
+    const MEMBERS: usize = 145;
+    const PAIRS: usize = MEMBERS * (MEMBERS - 1) / 2;
+    let (storage, members) = session_with_members(MEMBERS).await;
+    let engine = Arc::new(ReasoningEngine::new(Arc::new(storage.clone_dyn()), 8, 3));
+    let worker = tokio::spawn(engine.clone().run());
+    let ids = || members.iter().map(|memory| memory.id).collect::<Vec<_>>();
+    let key = "oversized-session-cohort";
+
+    engine
+        .process_durable_session_wrapup(key.into(), ids())
         .await
-        .filter_map(|row| async move { row.ok() })
-        .filter(|relationship| {
-            std::future::ready(matches!(
-                &relationship.provenance,
-                Provenance::Derived { rule_id, .. } if rule_id == "D6"
-            ))
-        })
-        .count()
-        .await;
-    assert_eq!(
-        derived_d6, 10_000,
-        "145 choose 2 exceeds the deterministic total derivation ceiling"
+        .unwrap();
+    assert!(
+        derived_rows(&storage, "D6").await.is_empty(),
+        "a class past the budget writes nothing"
     );
+    let report = engine
+        .last_write_back()
+        .expect("the pass reports what it did");
+    assert_eq!(report.skipped_rows, PAIRS);
+    assert_eq!(report.committed_rows, 0);
+    assert_eq!(report.commits, 0);
+
+    storage.take_read_counts();
+    let queries_before = storage.reasoning_query_counts();
+    engine
+        .process_durable_session_wrapup(key.into(), ids())
+        .await
+        .unwrap();
+    let (point_reads, batch_reads) = storage.take_read_counts();
+    assert_eq!(
+        (point_reads, batch_reads),
+        (0, 0),
+        "a settled effect is answered by its marker, not re-derived"
+    );
+    assert_eq!(storage.reasoning_query_counts(), queries_before);
+    worker.abort();
+}
+
+/// D82: a durable pass interrupted between two commits resumes on retry and
+/// duplicates nothing. The rows already committed are no longer fresh, the
+/// effect key is still unapplied, and every row ends with one version.
+#[tokio::test]
+async fn interrupted_durable_write_back_resumes_without_duplicating_rows() {
+    const MEMBERS: usize = 40;
+    const PAIRS: usize = MEMBERS * (MEMBERS - 1) / 2;
+    let (storage, members) = session_with_members(MEMBERS).await;
+    let engine = Arc::new(ReasoningEngine::new(Arc::new(storage.clone_dyn()), 8, 3));
+    let worker = tokio::spawn(engine.clone().run());
+    let ids = || members.iter().map(|memory| memory.id).collect::<Vec<_>>();
+    let key = "interrupted-session-cohort";
+
+    storage.fail_idempotent_batch_at(2);
+    let interrupted = engine
+        .process_durable_session_wrapup(key.into(), ids())
+        .await;
+    assert!(
+        interrupted.is_err(),
+        "the pass fails when its second commit does"
+    );
+    let committed = derived_rows(&storage, "D6").await.len();
+    assert_eq!(
+        committed,
+        exocortex_storage::CHUNKED_COMMIT_ROWS,
+        "exactly the first commit landed"
+    );
+    engine
+        .process_durable_session_wrapup(key.into(), ids())
+        .await
+        .unwrap();
+    let rows = derived_rows(&storage, "D6").await;
+    assert_eq!(rows.len(), PAIRS, "the retry completes the set");
+    for row in &rows {
+        assert_eq!(
+            storage.relationship_history(&row.id).len(),
+            1,
+            "no row is written twice"
+        );
+    }
+    let report = engine
+        .last_write_back()
+        .expect("the pass reports what it did");
+    assert_eq!(report.committed_rows, PAIRS - committed);
+    assert_eq!(report.skipped_rows, 0);
+
+    // The completed pass is settled: a replay of the same effect derives
+    // nothing, even though the graph still yields the same cohort.
+    storage.take_read_counts();
+    engine
+        .process_durable_session_wrapup(key.into(), ids())
+        .await
+        .unwrap();
+    let (point_reads, batch_reads) = storage.take_read_counts();
+    assert_eq!((point_reads, batch_reads), (0, 0));
+    assert_eq!(derived_rows(&storage, "D6").await.len(), PAIRS);
+    worker.abort();
+}
+
+/// D82: a row's inverse companion is a second body in the same commit, so it
+/// counts toward the commit budget. Seventy implied Solves rows are 140
+/// bodies: three commits, where companions were free it would be two.
+#[tokio::test]
+async fn inverse_companions_count_toward_the_commit_budget() {
+    const FIXES: usize = 70;
+    let storage = InMemoryStorage::new(ontology());
+    let target = mem(exocortex_pack_dev_v1::MemoryType::Problem.id(), &[], &[]);
+    let fixes = (0..FIXES)
+        .map(|_| mem(exocortex_pack_dev_v1::MemoryType::Fix.id(), &[], &[]))
+        .collect::<Vec<_>>();
+    let edges = fixes
+        .iter()
+        .map(|memory| asserted_edge(memory.id, target.id, exocortex_kernel::kinds::FIXES))
+        .collect::<Vec<_>>();
+    let mut memories = Vec::with_capacity(fixes.len() + 1);
+    memories.push(target);
+    memories.extend(fixes.iter().cloned());
+    storage.upsert_batch(&memories, &edges).await.unwrap();
+
+    let engine = Arc::new(ReasoningEngine::new(Arc::new(storage.clone_dyn()), 8, 3));
+    let worker = tokio::spawn(engine.clone().run());
+    engine
+        .process_durable_session_wrapup(
+            "implied-solves".into(),
+            fixes.iter().map(|memory| memory.id).collect(),
+        )
+        .await
+        .unwrap();
+    worker.abort();
+
+    assert_eq!(derived_rows(&storage, "D1").await.len(), 2 * FIXES);
+    let report = engine
+        .last_write_back()
+        .expect("the pass reports what it did");
+    assert_eq!(report.committed_rows, FIXES);
+    let budget = exocortex_storage::CHUNKED_COMMIT_ROWS / 2;
+    assert_eq!(report.commits, FIXES.div_ceil(budget) as u32);
+}
+
+/// An asserted relationship between two memories.
+fn asserted_edge(from: MemoryId, to: MemoryId, kind: exocortex_kernel::RelKindId) -> Relationship {
+    Relationship {
+        id: RelationshipId::derive(from, kind, to, None),
+        kind,
+        from,
+        to,
+        visibility: Visibility::Org,
+        provenance: Provenance::Asserted {
+            author: "t".into(),
+            producer_kind: None,
+        },
+        properties: exocortex_kernel::RelationshipProperties {
+            strength: 1.0,
+            confidence: 1.0,
+            context: None,
+            evidence_count: 1,
+            success_rate: None,
+            validation_count: 0,
+            counter_evidence_count: 0,
+            last_validated: chrono::Utc::now(),
+        },
+        description: None,
+        bidirectional: false,
+        valid_from: chrono::Utc::now(),
+        valid_until: None,
+        recorded_at: chrono::Utc::now(),
+        invalidated_by: None,
+        lsn: LSN::new_local(0),
+    }
 }
 
 #[test]
@@ -915,4 +1077,109 @@ async fn transitive_evidence_is_the_two_hops() {
         Visibility::Private,
         "derived edge is no wider than either endpoint or supporting hop"
     );
+}
+
+/// D82: the live timing bound, in the D56 style. A session of 63 members
+/// derives 1,953 cohort rows, and the real engine must commit every one of
+/// them through the real store with no single commit near the falkordb
+/// client's response ceiling. Before, the whole set went as one compound
+/// query. Skipped, loudly, when no live store is configured:
+/// `FALKOR_URL=falkor://127.0.0.1:6379 cargo test -p exocortex-reasoning --test rules live_`.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_large_derived_set_commits_with_every_chunk_under_the_bound() {
+    const MEMBERS: usize = 63;
+    const PAIRS: usize = MEMBERS * (MEMBERS - 1) / 2;
+    let Ok(url) = std::env::var("FALKOR_URL") else {
+        eprintln!(
+            "skipping live_large_derived_set_commits_with_every_chunk_under_the_bound: FALKOR_URL not set"
+        );
+        return;
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_nanos();
+    let storage = exocortex_storage::FalkorStorage::connect(
+        exocortex_storage::FalkorConfig {
+            falkor_url: url.clone(),
+            redis_url: std::env::var("REDIS_URL")
+                .unwrap_or_else(|_| url.replacen("falkor://", "redis://", 1)),
+            graph_name: format!("exocortex_reasoning_write_back_{nanos}"),
+            org_id: "test-org".into(),
+            node_id: "write-back-timing".into(),
+        },
+        ontology(),
+    )
+    .await
+    .expect("connect live Falkor");
+    use exocortex_storage::Storage as _;
+
+    let session = mem(
+        exocortex_pack_dev_v1::MemoryType::Conversation.id(),
+        &[],
+        &[],
+    );
+    let members = (0..MEMBERS)
+        .map(|_| mem(exocortex_pack_dev_v1::MemoryType::General.id(), &[], &[]))
+        .collect::<Vec<_>>();
+    let edges = members
+        .iter()
+        .map(|memory| asserted_edge(memory.id, session.id, exocortex_kernel::kinds::IN_SESSION))
+        .collect::<Vec<_>>();
+    for chunk in members.chunks(20) {
+        storage
+            .upsert_batch(chunk, &[])
+            .await
+            .expect("seed members");
+    }
+    for chunk in edges.chunks(20) {
+        storage
+            .upsert_batch(&[session.clone()], chunk)
+            .await
+            .expect("seed edges");
+    }
+
+    let engine = Arc::new(ReasoningEngine::new(Arc::new(storage), 8, 3));
+    let worker = tokio::spawn(engine.clone().run());
+    let key = "live-timing-session-cohort";
+    engine
+        .process_durable_session_wrapup(
+            key.into(),
+            members.iter().map(|memory| memory.id).collect(),
+        )
+        .await
+        .expect("the durable pass commits");
+    let report = engine
+        .last_write_back()
+        .expect("the pass reports what it did");
+    assert_eq!(report.skipped_rows, 0);
+    assert_eq!(report.committed_rows, PAIRS);
+    assert_eq!(
+        report.commits as usize,
+        PAIRS.div_ceil(exocortex_storage::CHUNKED_COMMIT_ROWS)
+    );
+    assert!(
+        report.slowest_commit < std::time::Duration::from_millis(200),
+        "the slowest commit took {:?}; a write-back commit has regressed past the bound (D82)",
+        report.slowest_commit
+    );
+    eprintln!(
+        "live write-back: {} rows in {} commits, slowest commit {:?}",
+        report.committed_rows, report.commits, report.slowest_commit
+    );
+
+    // A second effect over the same session derives the same rows, finds
+    // them all present, and writes nothing.
+    engine
+        .process_durable_session_wrapup(
+            "live-timing-second-effect".into(),
+            members.iter().map(|memory| memory.id).collect(),
+        )
+        .await
+        .expect("the second durable pass settles");
+    let replay = engine
+        .last_write_back()
+        .expect("the pass reports what it did");
+    assert_eq!((replay.committed_rows, replay.commits), (0, 0));
+    worker.abort();
 }

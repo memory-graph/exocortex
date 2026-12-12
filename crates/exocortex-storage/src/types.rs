@@ -105,6 +105,14 @@ pub const CLIENT_SAFE_BATCH_ROWS: usize = 256;
 /// arrives oversized.
 pub const MAX_COMPOUND_BATCH_ROWS: usize = 512;
 
+/// D82: the largest number of relationship rows, inverse companions counted,
+/// that a writer committing in chunks puts in one commit. One compound query
+/// costs more per row as it grows, so a chunk this size sits well inside the
+/// falkordb client's response ceiling on every supported runtime (64 bodies
+/// measured at roughly 50-70 ms on FalkorDB 4.18.11, against 162 ms for
+/// 100 and 435 ms for 200). The reasoning write-back commits by it.
+pub const CHUNKED_COMMIT_ROWS: usize = 64;
+
 /// Unacknowledged post-ingest effects, split into claimable and parked.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IngestEffectBacklog {

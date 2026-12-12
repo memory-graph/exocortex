@@ -14,6 +14,6 @@ pub mod engine;
 pub mod explain;
 pub mod rules;
 
-pub use engine::{ReasoningEngine, ReasoningWork};
+pub use engine::{ReasoningEngine, ReasoningWork, WriteBackReport};
 pub use explain::{EdgeFacts, ExplainEngine, EXPLAIN_SCM};
 pub use rules::{prime, Derived};

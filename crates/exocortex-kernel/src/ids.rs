@@ -74,13 +74,17 @@ impl MemoryId {
 
     /// Lowercase 32-character hex form of this id.
     pub fn to_hex(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::with_capacity(32);
-        for byte in self.0 {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
+        hex16(&self.0)
     }
+}
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn update_framed(hasher: &mut blake3::Hasher, value: &[u8]) {
@@ -110,6 +114,28 @@ impl RelationshipId {
         let mut out = [0u8; 16];
         out.copy_from_slice(&h.finalize().as_bytes()[..16]);
         Self(out)
+    }
+
+    /// Identity of an ordered run of relationship ids, for a writer that
+    /// applies one derived set in several at-most-once commits (D82):
+    /// `blake3("relationship-run-v1" || count || ids)[..16]`. The same rows
+    /// in the same order derive the same identity and any other run derives
+    /// another, so a commit's operation key is its content.
+    pub fn derive_run(members: &[RelationshipId]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"relationship-run-v1");
+        hasher.update(&(members.len() as u64).to_le_bytes());
+        for member in members {
+            hasher.update(&member.0);
+        }
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        Self(out)
+    }
+
+    /// Lowercase 32-character hex form of this id.
+    pub fn to_hex(&self) -> String {
+        hex16(&self.0)
     }
 }
 
