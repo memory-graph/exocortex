@@ -1601,3 +1601,64 @@ async fn a_step_that_fails_between_two_pieces_rolls_back_its_first() {
         "the failed cycle's journal is complete"
     );
 }
+
+/// R15-7: a Dreams piece is cut by what the store writes for it, so a row
+/// of another pack's kind weighs its inverse companion too.
+#[tokio::test]
+async fn a_steps_pieces_weigh_another_packs_companions() {
+    const MEMBERS: usize = 40;
+    let onto = Arc::new(
+        exocortex_kernel::Ontology::from_packs(vec![
+            exocortex_pack_dev_v1::pack_def(),
+            exocortex_pack_study_v1::pack_def(),
+        ])
+        .unwrap(),
+    );
+    let storage = InMemoryStorage::new(onto.clone());
+    let members: Vec<Memory> = (0..MEMBERS)
+        .map(|index| mem_with_embedding(index, None, unit(index)))
+        .collect();
+    let kind = onto.kind_id("Reinforces").unwrap();
+    let edges: Vec<Relationship> = (0..MEMBERS)
+        .map(|index| {
+            relationship(
+                members[index].id,
+                members[(index * 7 + 3) % MEMBERS].id,
+                kind,
+            )
+        })
+        .collect();
+    for chunk in members.chunks(21) {
+        storage.upsert_batch(chunk, &[]).await.unwrap();
+    }
+    for chunk in edges.chunks(32) {
+        storage.upsert_batch(&[], chunk).await.unwrap();
+    }
+    let engine = DreamsEngine::new(
+        Arc::new(storage.clone_dyn()),
+        DreamsTrigger::default(),
+        0.01,
+        0.05,
+        false,
+        "pack-pieces".into(),
+    )
+    .with_ontology(onto);
+    let region = RegionKey {
+        org: "o".into(),
+        project: "p".into(),
+        memory_type: 3,
+    };
+
+    let result = engine.try_consolidate(&region).await.expect("cycle");
+    assert_eq!(
+        result.strengthened.len(),
+        2 * MEMBERS,
+        "every row and its companion is strengthened"
+    );
+    let commits = storage.take_journaled_batch_rows();
+    assert_eq!(
+        &commits[commits.len() - 3..],
+        &[32, 32, 16],
+        "each row costs its companion too: two bodies apiece, 32 to a piece ({commits:?})"
+    );
+}

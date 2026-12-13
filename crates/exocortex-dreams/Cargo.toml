@@ -38,6 +38,8 @@ testing = ["exocortex-storage/testing"]
 [dev-dependencies]
 exocortex-dreams = { path = ".", features = ["testing"] }
 exocortex-pack-dev-v1 = { workspace = true }
+# R15-7: the rollback restores the inverse companions of every shipped pack.
+exocortex-pack-study-v1 = { workspace = true }
 futures = { workspace = true }
 # D40: the abstraction read-surface pin drives the ops registry handlers
 # (search/find_related) over a LocalCache snapshot — dev-only, no cycle

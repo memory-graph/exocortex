@@ -18,7 +18,7 @@ use smol_str::SmolStr;
 use tokio::sync::mpsc;
 use tracing::{info, instrument, warn};
 
-use exocortex_kernel::{Memory, MemoryId, Provenance, Relationship, RelationshipId, LSN};
+use exocortex_kernel::{Memory, MemoryId, Ontology, Provenance, Relationship, RelationshipId, LSN};
 use exocortex_storage::{
     FencedBatchCommit, FencedRestore, LeaseKey, RegionKey, Storage, CHUNKED_COMMIT_ROWS,
 };
@@ -49,8 +49,7 @@ struct RegionWorkingSet {
 }
 
 impl RegionWorkingSet {
-    fn apply_relationship_writes(&mut self, writes: &[Relationship]) {
-        let ontology = dreams_ontology();
+    fn apply_relationship_writes(&mut self, ontology: &Ontology, writes: &[Relationship]) {
         for relationship in writes {
             self.relationships
                 .insert(relationship.id, relationship.clone());
@@ -184,8 +183,8 @@ impl CycleJournal {
         &mut self,
         writes: &[Relationship],
         current: &std::collections::HashMap<RelationshipId, Relationship>,
+        ontology: &Ontology,
     ) {
-        let ontology = dreams_ontology();
         let mut seen: std::collections::HashSet<RelationshipId> =
             writes.iter().map(|relationship| relationship.id).collect();
         for relationship in writes {
@@ -237,20 +236,22 @@ impl CycleJournal {
     }
 }
 
-fn dreams_ontology() -> &'static exocortex_kernel::Ontology {
-    static ONTOLOGY: std::sync::OnceLock<exocortex_kernel::Ontology> = std::sync::OnceLock::new();
-    ONTOLOGY.get_or_init(|| {
-        exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
-            .expect("the compiled development ontology must be valid")
-    })
+fn dreams_ontology() -> Arc<Ontology> {
+    static ONTOLOGY: std::sync::OnceLock<Arc<Ontology>> = std::sync::OnceLock::new();
+    Arc::clone(ONTOLOGY.get_or_init(|| {
+        Arc::new(
+            exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
+                .expect("the compiled development ontology must be valid"),
+        )
+    }))
 }
 
 /// D84: the slices of one step's rows that go into each journaled commit.
 fn journaled_chunks<'a>(
+    ontology: &Ontology,
     memories: &'a [Memory],
     relationships: &'a [Relationship],
 ) -> Vec<(&'a [Memory], &'a [Relationship])> {
-    let ontology = dreams_ontology();
     let weights: Vec<_> = relationships
         .iter()
         .map(|relationship| {
@@ -353,6 +354,9 @@ pub struct DreamsEngine<S: Storage> {
     pub rx_fire: tokio::sync::Mutex<mpsc::Receiver<(RegionKey, RegionWriteCounters)>>,
     /// Node identity for lease tokens.
     pub node_id: SmolStr,
+    /// The ontology the storage expands inverse companions with. The dev
+    /// pack until `with_ontology` says otherwise.
+    ontology: Arc<exocortex_kernel::Ontology>,
     /// Discovery proposals awaiting `accept_discovery` (R-Dr1).
     pub discoveries: DashMap<uuid::Uuid, Discovery>,
     /// Last successfully consolidated cycle, retained for health/acceptance
@@ -378,6 +382,14 @@ impl<S: Storage + 'static> DreamsEngine<S> {
     /// Attach the re-election leader gate (see field docs).
     pub fn with_leader_gate(mut self, gate: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.leader_gate = Some(gate);
+        self
+    }
+
+    /// Weigh and journal inverse companions with the ontology the storage
+    /// expands them with: every shipped pack in a deployed node, not the dev
+    /// pack alone.
+    pub fn with_ontology(mut self, ontology: Arc<exocortex_kernel::Ontology>) -> Self {
+        self.ontology = ontology;
         self
     }
 
@@ -407,6 +419,7 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             tx_fire,
             rx_fire: tokio::sync::Mutex::new(rx_fire),
             node_id,
+            ontology: dreams_ontology(),
             discoveries: DashMap::new(),
             last_result: tokio::sync::RwLock::new(None),
             lease_ttl: Duration::from_secs(60),
@@ -1377,8 +1390,11 @@ impl<S: Storage + 'static> DreamsEngine<S> {
                 m.valid_until = Some(now);
                 m.invalidated_by = Some(c.a);
                 let relationship_updates: Vec<_> = relationship_updates.into_values().collect();
-                journal
-                    .prepare_relationship_writes(&relationship_updates, &working_set.relationships);
+                journal.prepare_relationship_writes(
+                    &relationship_updates,
+                    &working_set.relationships,
+                    &self.ontology,
+                );
                 self.commit_journaled(
                     journal,
                     lease,
@@ -1387,7 +1403,7 @@ impl<S: Storage + 'static> DreamsEngine<S> {
                 )
                 .await?;
                 working_set.memories.insert(m.id, m);
-                working_set.apply_relationship_writes(&relationship_updates);
+                working_set.apply_relationship_writes(&self.ontology, &relationship_updates);
                 res.merged.push(c.b);
             }
         }
@@ -1444,13 +1460,13 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             updates.push(r);
         }
         updates.sort_by_key(|relationship| relationship.id);
-        journal.prepare_relationship_writes(&updates, &working_set.relationships);
+        journal.prepare_relationship_writes(&updates, &working_set.relationships, &self.ontology);
         for r in &updates {
             res.strengthened.push(r.id);
         }
         if !updates.is_empty() {
             self.commit_journaled(journal, lease, &[], &updates).await?;
-            working_set.apply_relationship_writes(&updates);
+            working_set.apply_relationship_writes(&self.ontology, &updates);
         }
         Ok(())
     }
@@ -1525,10 +1541,10 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             fresh.push(edge);
         }
         if !fresh.is_empty() {
-            journal.prepare_relationship_writes(&fresh, &working_set.relationships);
+            journal.prepare_relationship_writes(&fresh, &working_set.relationships, &self.ontology);
             self.commit_journaled(journal, lease, &[], &fresh).await?;
             res.similar_edges.extend(fresh.iter().map(|e| e.id));
-            working_set.apply_relationship_writes(&fresh);
+            working_set.apply_relationship_writes(&self.ontology, &fresh);
             metrics::counter!("exocortex_dreams_similar_edges_total").increment(fresh.len() as u64);
         }
         Ok(())
@@ -1776,13 +1792,13 @@ impl<S: Storage + 'static> DreamsEngine<S> {
         if new_memories.is_empty() && new_edges.is_empty() {
             return Ok(());
         }
-        journal.prepare_relationship_writes(&new_edges, &working_set.relationships);
+        journal.prepare_relationship_writes(&new_edges, &working_set.relationships, &self.ontology);
         self.commit_journaled(journal, lease, &new_memories, &new_edges)
             .await?;
         for memory in &new_memories {
             working_set.memories.insert(memory.id, memory.clone());
         }
-        working_set.apply_relationship_writes(&new_edges);
+        working_set.apply_relationship_writes(&self.ontology, &new_edges);
         metrics::counter!("exocortex_dreams_abstractions_total")
             .increment(new_memories.len() as u64);
         Ok(())
@@ -1812,7 +1828,9 @@ impl<S: Storage + 'static> DreamsEngine<S> {
         memories: &[Memory],
         relationships: &[Relationship],
     ) -> anyhow::Result<()> {
-        for (chunk_memories, chunk_relationships) in journaled_chunks(memories, relationships) {
+        for (chunk_memories, chunk_relationships) in
+            journaled_chunks(&self.ontology, memories, relationships)
+        {
             let commit = self
                 .storage
                 .upsert_batch_fenced_journaled(
@@ -2719,7 +2737,7 @@ mod journaled_chunk_tests {
         let rows: Vec<Relationship> = (0..40u8)
             .map(|index| solves(MemoryId([index; 16]), MemoryId([index + 1; 16]), kind))
             .collect();
-        let sizes: Vec<usize> = journaled_chunks(&[], &rows)
+        let sizes: Vec<usize> = journaled_chunks(&dreams_ontology(), &[], &rows)
             .into_iter()
             .map(|(_, rows)| rows.len())
             .collect();
@@ -2727,6 +2745,33 @@ mod journaled_chunk_tests {
             sizes,
             vec![32, 8],
             "each row and its companion share the budget"
+        );
+    }
+
+    /// A row of another pack's kind weighs its companion too, once the
+    /// planner is given the ontology the store expands with.
+    #[test]
+    fn journaled_chunks_weigh_another_packs_companion() {
+        let store_ontology = exocortex_kernel::Ontology::from_packs(vec![
+            exocortex_pack_dev_v1::pack_def(),
+            exocortex_pack_study_v1::pack_def(),
+        ])
+        .unwrap();
+        let kind = store_ontology.kind_id("Reinforces").unwrap();
+        let rows: Vec<Relationship> = (0..40u8)
+            .map(|index| solves(MemoryId([index; 16]), MemoryId([index + 100; 16]), kind))
+            .collect();
+        let sizes = |ontology: &Ontology| {
+            journaled_chunks(ontology, &[], &rows)
+                .into_iter()
+                .map(|(_, rows)| rows.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(&store_ontology), vec![32, 8]);
+        assert_eq!(
+            sizes(&dreams_ontology()),
+            vec![40],
+            "the dev pack alone sees no companion"
         );
     }
 

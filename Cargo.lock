@@ -1710,6 +1710,7 @@ dependencies = [
  "exocortex-kernel",
  "exocortex-ops",
  "exocortex-pack-dev-v1",
+ "exocortex-pack-study-v1",
  "exocortex-storage",
  "exocortex-wire",
  "futures",

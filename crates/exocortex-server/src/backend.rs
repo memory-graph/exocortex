@@ -852,6 +852,7 @@ async fn run_backend_node_inner<S: Storage + 'static>(
         true,
         args.node_id.clone().into(),
     )
+    .with_ontology(ontology.clone())
     .with_leader_gate(leader_gate.clone());
     if let Some(queue) = &distributed_fire {
         dreams_engine = dreams_engine.with_distributed_fire(queue.clone());

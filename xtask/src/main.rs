@@ -1098,6 +1098,18 @@ fn storage_conformance() -> Result<()> {
             ],
             &[],
         )?;
+        run(
+            &[
+                "test",
+                "-p",
+                "exocortex-dreams",
+                "--features",
+                "integration",
+                "--test",
+                "journal_live",
+            ],
+            &[],
+        )?;
         println!("storage-conformance: live Falkor suite PASS");
     } else {
         println!(
