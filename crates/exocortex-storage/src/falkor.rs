@@ -5270,6 +5270,12 @@ mod compound_batch_tests {
             (rows, max),
             (MAX_COMPOUND_BATCH_ROWS + 1, MAX_COMPOUND_BATCH_ROWS)
         );
+        // A session batch of n memories reaches the seam as 3n+1 rows: the
+        // grouping node, one InSession edge per memory and its companion.
+        // Past 170 memories the seam refuses it and the ingest server
+        // answers every row with ResourceLimitExceeded.
+        assert!(admit_compound_batch("test", 171, 340).is_ok());
+        assert!(admit_compound_batch("test", 172, 342).is_err());
     }
 }
 

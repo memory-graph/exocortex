@@ -1282,7 +1282,22 @@ fn internal_storage_status(
 /// Both retryable operations are idempotent: the load is a read, and the
 /// commit deduplicates by batch key (retrying a landed commit yields
 /// `Duplicate`, which the caller already handles).
-async fn storage_retry<T, F, Fut>(operation: &'static str, mut call: F) -> Result<T, Status>
+async fn storage_retry<T, F, Fut>(operation: &'static str, call: F) -> Result<T, Status>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, exocortex_storage::StorageError>>,
+{
+    storage_retry_raw(operation, call)
+        .await
+        .map_err(|error| internal_storage_status(operation, error))
+}
+
+/// `storage_retry` with the storage error kept, for a caller that answers
+/// one of them itself.
+async fn storage_retry_raw<T, F, Fut>(
+    operation: &'static str,
+    mut call: F,
+) -> Result<T, exocortex_storage::StorageError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, exocortex_storage::StorageError>>,
@@ -1307,7 +1322,7 @@ where
                     tokio::time::sleep(RETRY_GAP).await;
                     continue;
                 }
-                return Err(internal_storage_status(operation, error));
+                return Err(error);
             }
         }
     }
@@ -2172,7 +2187,7 @@ impl<S: Storage + 'static> IngestServer<S> {
             batch_id: batch.batch_id.clone().into(),
         };
         let effect = self.post_ingest_effect(batch, rows, &key);
-        let outcome = storage_retry("commit ingest batch", || {
+        let outcome = match storage_retry_raw("commit ingest batch", || {
             self.storage.commit_ingest_batch_with_effect(
                 &key,
                 &rows.memories,
@@ -2181,7 +2196,30 @@ impl<S: Storage + 'static> IngestServer<S> {
                 &effect,
             )
         })
-        .await?;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(exocortex_storage::StorageError::BatchTooLarge { rows, max }) => {
+                // The batch's own answer, not a store failure: the caller
+                // can act on a limit, where an internal error it would
+                // retry forever.
+                tracing::warn!(
+                    batch_id = %batch.batch_id,
+                    rows,
+                    max,
+                    "ingest batch refused at the storage seam"
+                );
+                return Ok(Err(ack_reject_all(
+                    batch,
+                    RejectCode::ResourceLimitExceeded,
+                    &format!(
+                        "the batch materializes {rows} store rows, past the store's {max}-row \
+                         commit bound; send it as smaller batches"
+                    ),
+                )));
+            }
+            Err(error) => return Err(internal_storage_status("commit ingest batch", error)),
+        };
         match outcome {
             IngestCommitOutcome::Committed { settled, .. } => {
                 self.post_ingest_notify.notify_one();

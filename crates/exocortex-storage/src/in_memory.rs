@@ -69,6 +69,7 @@ struct InMemoryInner {
     fail_next_ingest_commit: AtomicBool,
     fail_idempotent_batch_at: AtomicU64,
     fail_journaled_batch_at: AtomicU64,
+    refuse_ingest_commits_over_rows: AtomicU64,
     journaled_batch_rows: Mutex<Vec<u64>>,
     audited_batch_rows: Mutex<Vec<u64>>,
     backlog_reads: AtomicU64,
@@ -218,6 +219,7 @@ impl InMemoryStorage {
                 fail_next_ingest_commit: AtomicBool::new(false),
                 fail_idempotent_batch_at: AtomicU64::new(0),
                 fail_journaled_batch_at: AtomicU64::new(0),
+                refuse_ingest_commits_over_rows: AtomicU64::new(0),
                 journaled_batch_rows: Default::default(),
                 audited_batch_rows: Default::default(),
                 backlog_reads: AtomicU64::new(0),
@@ -285,6 +287,15 @@ impl InMemoryStorage {
         self.inner
             .fail_journaled_batch_at
             .store(call, Ordering::SeqCst);
+    }
+
+    /// Refuse every ingest commit of more than `rows` rows the way the
+    /// Falkor adapter's seam does (D82); zero lifts the refusal.
+    #[doc(hidden)]
+    pub fn refuse_ingest_commits_over_rows(&self, rows: usize) {
+        self.inner
+            .refuse_ingest_commits_over_rows
+            .store(rows as u64, Ordering::SeqCst);
     }
 
     /// Inject one cleanup-completion failure after external reclamation.
@@ -1041,6 +1052,14 @@ impl Storage for InMemoryStorage {
         accepted: u32,
         effect: &PostIngestEffect,
     ) -> Result<IngestCommitOutcome, StorageError> {
+        let bound = self
+            .inner
+            .refuse_ingest_commits_over_rows
+            .load(Ordering::SeqCst) as usize;
+        let rows = memories.len() + relationships.len();
+        if bound > 0 && rows > bound {
+            return Err(StorageError::BatchTooLarge { rows, max: bound });
+        }
         if self
             .inner
             .fail_next_ingest_commit

@@ -2451,3 +2451,60 @@ async fn the_outbox_gauges_refresh_while_the_backlog_is_draining() {
         "the gauges were read {reads} times while {EFFECTS} effects drained"
     );
 }
+
+/// D82: a batch the storage seam refuses for its size is the batch's own
+/// answer — every row rejected with a limit the caller can act on, nothing
+/// committed and no effect left. An internal error here left a client's
+/// WAL drain stopped on that entry for good.
+#[tokio::test]
+async fn a_batch_the_seam_refuses_is_answered_row_by_row_and_leaves_no_effect() {
+    let srv = Arc::new(server());
+    registered(&srv, 3).await;
+    let mut wide = batch(vec![
+        draft("wide-a", "Fix", 1),
+        draft("wide-b", "Fix", 1),
+        draft("wide-c", "Fix", 1),
+    ]);
+    wide.batch_id = "0000-wide".into();
+    wide.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
+    srv.storage.refuse_ingest_commits_over_rows(2);
+
+    let ack = srv
+        .submit(tonic::Request::new(sign(wide.clone(), [5; 32])))
+        .await
+        .expect("the refusal is the batch's answer, not a transport error")
+        .into_inner();
+    assert_eq!(ack.accepted, 0);
+    assert_eq!(ack.rejected, 3);
+    assert_eq!(ack.rejections.len(), 3);
+    for row in &ack.rejections {
+        assert_eq!(row.code, RejectCode::ResourceLimitExceeded as i32);
+        assert!(
+            row.detail.ends_with(
+                "10 store rows, past the store's 2-row commit bound; send it as smaller batches"
+            ),
+            "the row names the materialized width and the limit: {}",
+            row.detail
+        );
+    }
+    assert!(
+        srv.storage
+            .pending_ingest_effects(10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused batch leaves no effect behind"
+    );
+
+    srv.storage.refuse_ingest_commits_over_rows(0);
+    wide.batch_id = "0001-wide".into();
+    let ack = srv
+        .submit(tonic::Request::new(sign(wide, [5; 32])))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        ack.accepted, 3,
+        "the refusal committed nothing, so a batch that fits commits"
+    );
+}
