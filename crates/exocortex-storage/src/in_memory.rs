@@ -68,6 +68,7 @@ struct InMemoryInner {
     fail_next_batch_read: AtomicBool,
     fail_next_ingest_commit: AtomicBool,
     fail_idempotent_batch_at: AtomicU64,
+    fail_journaled_batch_at: AtomicU64,
     journaled_batch_rows: Mutex<Vec<u64>>,
     audited_batch_rows: Mutex<Vec<u64>>,
     backlog_reads: AtomicU64,
@@ -76,7 +77,9 @@ struct InMemoryInner {
     #[cfg(feature = "testing")]
     unacknowledgeable_ingest_effect: Mutex<Option<smol_str::SmolStr>>,
     #[cfg(feature = "testing")]
-    transient_ack_failures: Mutex<HashMap<smol_str::SmolStr, u32>>,
+    transient_ack_failures: Mutex<HashMap<smol_str::SmolStr, std::time::Instant>>,
+    #[cfg(feature = "testing")]
+    transient_ack_failures_injected: AtomicU64,
     #[cfg(test)]
     fence_checkpoint: Mutex<Option<std::sync::Arc<FenceCheckpoint>>>,
     #[cfg(test)]
@@ -214,6 +217,7 @@ impl InMemoryStorage {
                 fail_next_batch_read: AtomicBool::new(false),
                 fail_next_ingest_commit: AtomicBool::new(false),
                 fail_idempotent_batch_at: AtomicU64::new(0),
+                fail_journaled_batch_at: AtomicU64::new(0),
                 journaled_batch_rows: Default::default(),
                 audited_batch_rows: Default::default(),
                 backlog_reads: AtomicU64::new(0),
@@ -223,6 +227,8 @@ impl InMemoryStorage {
                 unacknowledgeable_ingest_effect: Default::default(),
                 #[cfg(feature = "testing")]
                 transient_ack_failures: Default::default(),
+                #[cfg(feature = "testing")]
+                transient_ack_failures_injected: AtomicU64::new(0),
                 mutation_gate: Default::default(),
                 #[cfg(test)]
                 fence_checkpoint: Default::default(),
@@ -271,6 +277,16 @@ impl InMemoryStorage {
             .fail_idempotent_batch_at
             .store(call, Ordering::SeqCst);
     }
+    /// Fail the Nth `upsert_batch_fenced_journaled` call from now, once, so
+    /// a step that commits in pieces can be interrupted between two of its
+    /// pieces (D84).
+    #[doc(hidden)]
+    pub fn fail_journaled_batch_at(&self, call: u64) {
+        self.inner
+            .fail_journaled_batch_at
+            .store(call, Ordering::SeqCst);
+    }
+
     /// Inject one cleanup-completion failure after external reclamation.
     #[doc(hidden)]
     #[cfg(feature = "testing")]
@@ -288,17 +304,29 @@ impl InMemoryStorage {
         *self.inner.unacknowledgeable_ingest_effect.lock().unwrap() =
             Some(smol_str::SmolStr::new(effect_id));
     }
-    /// Make the next `times` acknowledgements of one effect fail, then let
-    /// them through: the transient-failure shape a spaced retry must ride
-    /// out without parking the effect (D79).
+    /// Make every acknowledgement of one effect fail until `deadline`, then
+    /// let them through: an outage shorter than the retry spacing, which a
+    /// spaced retry rides out without parking the effect (D79).
     #[doc(hidden)]
     #[cfg(feature = "testing")]
-    pub fn fail_ingest_effect_acknowledgements(&self, effect_id: &str, times: u32) {
+    pub fn fail_ingest_effect_acknowledgements_until(
+        &self,
+        effect_id: &str,
+        deadline: std::time::Instant,
+    ) {
         self.inner
             .transient_ack_failures
             .lock()
             .unwrap()
-            .insert(smol_str::SmolStr::new(effect_id), times);
+            .insert(smol_str::SmolStr::new(effect_id), deadline);
+    }
+    /// Take how many acknowledgements the injected outage has failed so far.
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn take_injected_transient_ack_failures(&self) -> u64 {
+        self.inner
+            .transient_ack_failures_injected
+            .swap(0, Ordering::SeqCst)
     }
     /// Fail the next bulk stream after `after` valid rows (Dreams/cache fault tests).
     #[doc(hidden)]
@@ -1148,19 +1176,20 @@ impl Storage for InMemoryStorage {
             ));
         }
         #[cfg(feature = "testing")]
-        if let Some(remaining) = self
+        if self
             .inner
             .transient_ack_failures
             .lock()
             .unwrap()
-            .get_mut(effect_id)
+            .get(effect_id)
+            .is_some_and(|until| std::time::Instant::now() < *until)
         {
-            if *remaining > 0 {
-                *remaining -= 1;
-                return Err(StorageError::Backend(
-                    "injected transient acknowledgement failure".into(),
-                ));
-            }
+            self.inner
+                .transient_ack_failures_injected
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(StorageError::Backend(
+                "injected transient acknowledgement failure".into(),
+            ));
         }
         let _gate = self.inner.mutation_gate.lock().unwrap();
         let mut effects = self.inner.ingest_effects.lock().unwrap();
@@ -2178,6 +2207,17 @@ impl Storage for InMemoryStorage {
         cycle_id: &str,
         lease: &OwnerLease,
     ) -> Result<FencedBatchCommit, StorageError> {
+        let nth = self.inner.fail_journaled_batch_at.load(Ordering::SeqCst);
+        if nth > 0 {
+            self.inner
+                .fail_journaled_batch_at
+                .store(nth - 1, Ordering::SeqCst);
+            if nth == 1 {
+                return Err(StorageError::Backend(
+                    "injected journaled commit failure".into(),
+                ));
+            }
+        }
         self.inner
             .journaled_batch_rows
             .lock()

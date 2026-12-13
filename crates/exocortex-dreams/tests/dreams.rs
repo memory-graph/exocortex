@@ -1510,3 +1510,94 @@ async fn large_steps_commit_in_bounded_journaled_chunks() {
         "every strengthened row lands once"
     );
 }
+
+/// D84: a step commits in pieces, each recorded as it lands, so a failure
+/// between two pieces still rolls back the piece that landed.
+#[tokio::test]
+async fn a_step_that_fails_between_two_pieces_rolls_back_its_first() {
+    use futures::StreamExt;
+    const MEMBERS: usize = 40;
+    const EDGES: usize = 200;
+    let storage = InMemoryStorage::new(ontology());
+    let members: Vec<Memory> = (0..MEMBERS)
+        .map(|index| mem_with_embedding(index, None, unit(index)))
+        .collect();
+    let kind = kind_named("RelatedTo");
+    let mut edges = Vec::with_capacity(EDGES);
+    'pairs: for from in &members {
+        for to in &members {
+            if from.id == to.id {
+                continue;
+            }
+            edges.push(relationship(from.id, to.id, kind));
+            if edges.len() == EDGES {
+                break 'pairs;
+            }
+        }
+    }
+    storage.upsert_batch(&members, &edges).await.unwrap();
+    let shape = |row: &Relationship| {
+        (
+            row.kind,
+            row.from,
+            row.to,
+            row.properties.evidence_count,
+            row.properties.strength,
+            row.recorded_at,
+        )
+    };
+    let snapshot = async || {
+        let mut rows = std::collections::HashMap::new();
+        let mut stream = storage.stream_all_relationships().await;
+        while let Some(row) = stream.next().await {
+            let row = row.unwrap();
+            rows.insert(row.id, shape(&row));
+        }
+        rows
+    };
+    let before = snapshot().await;
+    assert_eq!(before.len(), EDGES, "the seeded edges");
+    let engine = DreamsEngine::new(
+        Arc::new(storage.clone_dyn()),
+        DreamsTrigger::default(),
+        0.01,
+        0.05,
+        false,
+        "piece-fault".into(),
+    );
+    let region = RegionKey {
+        org: "o".into(),
+        project: "p".into(),
+        memory_type: 3,
+    };
+    // The cycle's journaled commits here are an earlier step's, then the
+    // strengthened rows as 64, 64, 64 and 8: the third is that step's
+    // second piece.
+    storage.fail_journaled_batch_at(3);
+
+    assert!(
+        engine.try_consolidate(&region).await.is_err(),
+        "the step fails at its second piece"
+    );
+    let landed = storage.take_journaled_batch_rows();
+    assert!(
+        landed.len() >= 2 && landed[..].ends_with(&[CHUNKED_COMMIT_ROWS as u64]),
+        "its first piece had landed: {landed:?}"
+    );
+    assert_eq!(
+        snapshot().await,
+        before,
+        "the rollback restored the first piece"
+    );
+    assert!(
+        storage
+            .get_active_cycle_journal(&LeaseKey::Dreams {
+                org: "o".into(),
+                region: "p:3".into(),
+            })
+            .await
+            .unwrap()
+            .is_none(),
+        "the failed cycle's journal is complete"
+    );
+}

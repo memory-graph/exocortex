@@ -2293,12 +2293,16 @@ fn wire_producer_kinds_map_exhaustively_to_the_kernel() {
     }
 }
 
-/// D79: a deliverable effect whose first deliveries fail for a transient
-/// reason is retried after the retry wait and never parks.
+/// D79: an outage shorter than the retry spacing never parks the effect.
+/// Without the wait the drainer spends all five attempts inside the
+/// outage; with it the attempts outlast the outage and the last one lands.
 #[tokio::test]
 async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
+    // Four waits of half a second put the fifth attempt at two seconds.
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+    const OUTAGE: std::time::Duration = std::time::Duration::from_secs(2);
     let base = server().with_ingest_effect_retry_policy(exocortex_storage::EffectRetryPolicy {
-        retry_after: std::time::Duration::from_millis(10),
+        retry_after: RETRY,
         readmit_after: std::time::Duration::from_secs(3600),
     });
     let dreams = Arc::new(exocortex_dreams::DreamsEngine::new(
@@ -2330,11 +2334,10 @@ async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
     );
     let flaky_effect = srv.storage.pending_ingest_effects(10).await.unwrap()[0].clone();
     assert!(flaky_effect.effect_id.contains("0000-flaky"));
-    // Every attempt but the last one before parking fails for a reason that
-    // goes away.
-    srv.storage.fail_ingest_effect_acknowledgements(
+    // The outage ends one retry before the attempt that would park.
+    srv.storage.fail_ingest_effect_acknowledgements_until(
         flaky_effect.effect_id.as_str(),
-        u32::try_from(exocortex_storage::MAX_INGEST_EFFECT_ATTEMPTS - 1).unwrap(),
+        std::time::Instant::now() + OUTAGE,
     );
 
     let mut healthy = batch(vec![draft("healthy", "Fix", 1)]);
@@ -2374,6 +2377,13 @@ async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
         .map(|entry| entry.memories_since_last_cycle)
         .sum();
     assert_eq!(memories, 2, "each effect was delivered exactly once");
+    // The drainer polls an idle outbox at most once a second, so an attempt
+    // can land later than its wait; it can never land sooner.
+    assert!(
+        srv.storage.take_injected_transient_ack_failures()
+            < u64::try_from(exocortex_storage::MAX_INGEST_EFFECT_ATTEMPTS).unwrap(),
+        "the outage never costs the effect its last attempt"
+    );
     drainer.abort();
 }
 

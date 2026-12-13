@@ -2710,4 +2710,54 @@ mod journaled_chunk_tests {
         let mixed: Vec<usize> = (0..500).map(|index| index % 3 + 1).collect();
         assert!(check_plan(7, &mixed).len() > 1);
     }
+
+    /// A row whose kind has an inverse companion costs the store two bodies,
+    /// so forty SOLVES rows go as commits of 32 and 8.
+    #[test]
+    fn journaled_chunks_weigh_a_rows_inverse_companion() {
+        let kind = dreams_ontology().kind_id("Solves").expect("pack kind");
+        let rows: Vec<Relationship> = (0..40u8)
+            .map(|index| solves(MemoryId([index; 16]), MemoryId([index + 1; 16]), kind))
+            .collect();
+        let sizes: Vec<usize> = journaled_chunks(&[], &rows)
+            .into_iter()
+            .map(|(_, rows)| rows.len())
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![32, 8],
+            "each row and its companion share the budget"
+        );
+    }
+
+    fn solves(from: MemoryId, to: MemoryId, kind: exocortex_kernel::RelKindId) -> Relationship {
+        Relationship {
+            id: RelationshipId::derive(from, kind, to, None),
+            kind,
+            from,
+            to,
+            visibility: exocortex_kernel::Visibility::Org,
+            provenance: Provenance::Asserted {
+                author: "plan".into(),
+                producer_kind: None,
+            },
+            properties: exocortex_kernel::RelationshipProperties {
+                strength: 0.8,
+                confidence: 0.8,
+                context: None,
+                evidence_count: 1,
+                success_rate: None,
+                validation_count: 0,
+                counter_evidence_count: 0,
+                last_validated: chrono::Utc::now(),
+            },
+            description: None,
+            bidirectional: false,
+            valid_from: chrono::Utc::now(),
+            valid_until: None,
+            recorded_at: chrono::Utc::now(),
+            invalidated_by: None,
+            lsn: LSN::new_local(0),
+        }
+    }
 }

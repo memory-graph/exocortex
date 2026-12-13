@@ -16,10 +16,11 @@ use exocortex_kernel::{
 use exocortex_pack_dev_v1::pack_def;
 use exocortex_storage::{
     AuditEvent, CypherQuery, DiscoveryAcceptance, DiscoveryProposal, DiscoveryRecord,
-    EffectRetryPolicy, FalkorConfig, FalkorStorage, IngestBatchKey, IngestCommitOutcome,
-    IngestEffectBacklog, IngestRegionDelta, Invalidation, LeaseKey, MemoryFilter, OwnerLease,
-    PostIngestEffect, RegionKey, Storage, StorageError, TraversalSpec, VisibilityContext,
-    CHUNKED_COMMIT_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS, MEMORY_ROW_BODIES,
+    EffectRetryPolicy, FalkorConfig, FalkorStorage, FencedRestore, IngestBatchKey,
+    IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta, Invalidation, LeaseKey,
+    MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, Storage, StorageError, TraversalSpec,
+    VisibilityContext, CHUNKED_COMMIT_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS,
+    MEMORY_ROW_BODIES,
 };
 use futures::StreamExt;
 use std::sync::Arc;
@@ -3687,6 +3688,19 @@ itest!(
                 .expect("a legal batch still claims the key"),
             IngestCommitOutcome::Committed { .. }
         ));
+
+        // Nothing was spent on the refused calls: an allocation would have
+        // stopped at the armed pause instead of answering at once.
+        s.pause_next_lsn_for_testing();
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            s.upsert_batch(&[], &rows(oversized)),
+        )
+        .await;
+        assert!(
+            matches!(refused, Ok(Err(StorageError::BatchTooLarge { .. }))),
+            "the refusal comes before any LSN is spent: {refused:?}"
+        );
     }
 );
 
@@ -4074,11 +4088,20 @@ itest!(a_cancelled_query_gives_its_connection_back, {
     // What a cancelled caller left running still finishes, so give the
     // store a moment before asking whether the pool answers again.
     tokio::time::sleep(StdDuration::from_secs(5)).await;
-    let started = std::time::Instant::now();
-    let again = tokio::time::timeout(StdDuration::from_secs(20), s.get_relationships(&ids))
-        .await
-        .expect("the pool still answers after cancelled reads (D87)")
-        .expect("the read answers");
+    // A read that reaches the store and outlives the client's response
+    // ceiling answers with an error (D88's class, not a lost connection):
+    // only a pool that never lends again runs out the whole allowance.
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(20);
+    let again = loop {
+        match tokio::time::timeout_at(deadline, s.get_relationships(&ids)).await {
+            Ok(Ok(rows)) => break rows,
+            Ok(Err(error)) => {
+                eprintln!("the read after cancelled reads errored, retrying: {error}");
+                tokio::time::sleep(StdDuration::from_millis(200)).await;
+            }
+            Err(_) => panic!("the pool still answers after cancelled reads (D87)"),
+        }
+    };
     assert_eq!(again.len(), IDS);
     eprintln!(
         "cancelled reads cost nothing: the next read answered in {:?}",
@@ -4106,18 +4129,97 @@ itest!(repeated_reads_reuse_the_graphs_schema_cache, {
         .await
         .expect("warm read")
         .expect("row present");
-    let before = s.authenticated_connections().await.expect("auth count");
-    for row in &rows {
-        s.get_memory(&row.id)
-            .await
-            .expect("read")
-            .expect("row present");
+    // The count is the store's, so another test's connections can land in
+    // any one window; the smallest of three windows is this storage's own.
+    let mut smallest = u64::MAX;
+    for _ in 0..3 {
+        let before = s.connections_received().await.expect("connection count");
+        for row in &rows {
+            s.get_memory(&row.id)
+                .await
+                .expect("read")
+                .expect("row present");
+        }
+        let after = s.connections_received().await.expect("connection count");
+        smallest = smallest.min(after.saturating_sub(before));
     }
-    let after = s.authenticated_connections().await.expect("auth count");
-    eprintln!("{ROWS} reads opened {} store connections", after - before);
+    eprintln!("{ROWS} reads opened at least {smallest} store connections");
     assert!(
-        after - before <= 4,
-        "{ROWS} reads opened {} store connections; a kept schema cache should serve them (D87)",
-        after - before
+        smallest <= 4,
+        "{ROWS} reads opened at least {smallest} store connections; a kept schema cache should serve them (D87)"
     );
+});
+
+// D84: the restore and purge bodies find the current edge between its own
+// endpoints. Unanchored, each body walked every relationship in the graph:
+// on the owner's graph sixteen restore bodies took 764 ms and 37 ms anchored.
+itest!(anchored_restore_bodies_stay_inside_the_client_ceiling, {
+    const EDGES: usize = 24_000;
+    const ENDPOINTS: usize = 128;
+    const RESTORED: usize = 16;
+    let s = connect_graph("anchored-restore", fresh_graph("anchored_restore")).await;
+    let kind = ontology().kind_id("RelatedTo").expect("pack kind");
+    let endpoints: Vec<Memory> = (0..ENDPOINTS)
+        .map(|index| mem(&format!("anchored-{index}"), 3, Visibility::Org))
+        .collect();
+    for chunk in endpoints.chunks(25) {
+        s.upsert_batch(chunk, &[]).await.expect("seed endpoints");
+    }
+    let edges: Vec<Relationship> = (0..EDGES)
+        .map(|index| {
+            numbered_rel(
+                endpoints[index % ENDPOINTS].id,
+                endpoints[(index * 7 + 3) % ENDPOINTS].id,
+                kind,
+                index,
+            )
+        })
+        .collect();
+    for chunk in edges.chunks(CHUNKED_COMMIT_ROWS) {
+        s.upsert_batch(&[], chunk).await.expect("seed edges");
+    }
+    let lease = s
+        .acquire_lease(
+            &LeaseKey::Dreams {
+                org: "org".into(),
+                region: "anchored-restore".into(),
+            },
+            StdDuration::from_secs(60),
+        )
+        .await
+        .expect("lease");
+    let changed: Vec<Relationship> = edges[..RESTORED]
+        .iter()
+        .map(|edge| {
+            let mut edge = edge.clone();
+            edge.properties.evidence_count += 5;
+            edge
+        })
+        .collect();
+    let cycle = s
+        .upsert_batch_fenced(&[], &changed, &lease)
+        .await
+        .expect("the cycle's write");
+    let restore = FencedRestore {
+        relationships: edges[..RESTORED].to_vec(),
+        owned_relationship_lsns: cycle.relationship_lsns,
+        ..FencedRestore::default()
+    };
+
+    let started = std::time::Instant::now();
+    s.restore_fenced(&restore, &lease)
+        .await
+        .expect("the rollback answers inside the ceiling");
+    let took = started.elapsed();
+    eprintln!("{RESTORED} anchored restore bodies took {took:?}");
+    assert!(
+        took < StdDuration::from_millis(200),
+        "{RESTORED} restore bodies took {took:?}; an unanchored body walked the whole graph"
+    );
+    let ids: Vec<RelationshipId> = edges[..RESTORED].iter().map(|edge| edge.id).collect();
+    let restored = s.get_relationships(&ids).await.expect("read back");
+    assert_eq!(restored.len(), RESTORED);
+    for edge in restored {
+        assert_eq!(edge.properties.evidence_count, 1, "back at its preimage");
+    }
 });

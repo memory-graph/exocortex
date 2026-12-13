@@ -729,7 +729,12 @@ async fn a_write_between_rollback_pieces_does_not_reject_the_restore() {
         strengthened_graph("rollback_pieces", std::time::Duration::from_secs(60)).await;
     s.pause_restore_after_piece_for_testing(1);
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
-    s.wait_for_paused_restore_piece_for_testing().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        s.wait_for_paused_restore_piece_for_testing(),
+    )
+    .await
+    .expect("the rollback pauses between pieces, so it runs more than one");
     s.upsert_batch(&[mem(251)], &[])
         .await
         .expect("a concurrent write commits a higher LSN");
@@ -759,7 +764,12 @@ async fn a_rollback_piece_after_lease_expiry_is_rejected() {
         strengthened_graph("rollback_lease_clock", std::time::Duration::from_secs(8)).await;
     s.pause_restore_after_piece_for_testing(1);
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
-    s.wait_for_paused_restore_piece_for_testing().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        s.wait_for_paused_restore_piece_for_testing(),
+    )
+    .await
+    .expect("the rollback pauses between pieces, so it runs more than one");
     let left = (lease.expires_at - Utc::now())
         .to_std()
         .expect("the lease is still live after one piece");
@@ -818,7 +828,12 @@ async fn rollback_pieces_weigh_memory_rows_at_the_body_budget() {
 
     s.pause_restore_after_piece_for_testing(1);
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
-    s.wait_for_paused_restore_piece_for_testing().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        s.wait_for_paused_restore_piece_for_testing(),
+    )
+    .await
+    .expect("the rollback pauses between pieces, so it runs more than one");
     for (index, memory) in preimages.iter().enumerate() {
         let stored = s.get_memory(&memory.id).await.unwrap().unwrap();
         assert_eq!(

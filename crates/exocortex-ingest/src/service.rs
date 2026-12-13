@@ -1260,6 +1260,12 @@ fn batch_times(batch: &IngestBatch) -> Result<BatchTimes, RejectCode> {
     })
 }
 
+/// The outbox's two gauges, set from one read of the backlog.
+fn record_ingest_effect_backlog(backlog: &exocortex_storage::IngestEffectBacklog) {
+    metrics::gauge!("exocortex_ingest_effects_pending").set(backlog.pending as f64);
+    metrics::gauge!("exocortex_ingest_effects_parked").set(backlog.parked as f64);
+}
+
 fn internal_storage_status(
     operation: &'static str,
     error: exocortex_storage::StorageError,
@@ -2515,10 +2521,7 @@ impl<S: Storage + 'static> IngestServer<S> {
     /// outbox is visible without reading node logs.
     async fn refresh_ingest_effect_backlog(&self) {
         match self.storage.ingest_effect_backlog().await {
-            Ok(backlog) => {
-                metrics::gauge!("exocortex_ingest_effects_pending").set(backlog.pending as f64);
-                metrics::gauge!("exocortex_ingest_effects_parked").set(backlog.parked as f64);
-            }
+            Ok(backlog) => record_ingest_effect_backlog(&backlog),
             Err(error) => {
                 tracing::debug!(%error, "post-ingest backlog is unreadable");
             }
@@ -3190,3 +3193,7 @@ fn kernel_error_to_reject(e: &exocortex_kernel::KernelError) -> RejectCode {
 #[cfg(test)]
 #[path = "service_admission_tests.rs"]
 mod admission_order_tests;
+
+#[cfg(test)]
+#[path = "service_backlog_tests.rs"]
+mod backlog_gauge_tests;

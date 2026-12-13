@@ -1865,23 +1865,22 @@ impl FalkorStorage {
         Ok(!rows.is_empty())
     }
 
-    /// How many connections the store has authenticated since it started
-    /// (integration tests only, D87): every new store client connection
-    /// authenticates once, so the count is the connection churn.
+    /// How many connections the store has received since it started
+    /// (integration tests only, D87): the pool's churn. Every new
+    /// connection counts, with or without a password on the URL.
     #[cfg(feature = "integration")]
     #[doc(hidden)]
-    pub async fn authenticated_connections(&self) -> Result<u64, StorageError> {
+    pub async fn connections_received(&self) -> Result<u64, StorageError> {
         let mut redis = self.redis.clone();
         let info: String = redis::cmd("INFO")
-            .arg("commandstats")
+            .arg("stats")
             .query_async(&mut redis)
             .await
             .map_err(|error| StorageError::Backend(error.to_string()))?;
         Ok(info
             .lines()
-            .find_map(|line| line.strip_prefix("cmdstat_auth:calls="))
-            .and_then(|rest| rest.split(',').next())
-            .and_then(|calls| calls.trim().parse().ok())
+            .find_map(|line| line.strip_prefix("total_connections_received:"))
+            .and_then(|value| value.trim().parse().ok())
             .unwrap_or(0))
     }
 

@@ -1076,3 +1076,28 @@ mod feed_compatibility_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod effect_retry_policy_tests {
+    use super::*;
+
+    /// The drainer's default outlives a store restart and a Dreams cycle
+    /// between attempts, and readmits a parked effect long after.
+    #[test]
+    fn default_policy_spaces_attempts_by_a_minute_and_readmits_after_a_quarter_hour() {
+        let policy = EffectRetryPolicy::default();
+        let one_attempt_short = MAX_INGEST_EFFECT_ATTEMPTS - 1;
+        assert_eq!(
+            policy.wait_after_failure(1),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            policy.wait_after_failure(one_attempt_short),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            policy.wait_after_failure(MAX_INGEST_EFFECT_ATTEMPTS),
+            std::time::Duration::from_secs(15 * 60)
+        );
+    }
+}

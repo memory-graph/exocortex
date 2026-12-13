@@ -258,19 +258,22 @@ async fn session_cohort_is_evaluated_once_with_batched_existence_and_chunked_com
     assert_eq!(report.commits, expected_commits as u32);
 }
 
-/// D82: a rule class that derives past the budget is logged and counted, and
-/// nothing from it is written, not an arbitrary slice. Before, the set was
-/// truncated to 10,000 rows and sent as one compound query that could kill
-/// the store. The effect still settles, so a replay never derives again.
+/// D82: a rule class that derives just past the budget is counted where an
+/// operator reads, and nothing from it is written, not an arbitrary slice.
+/// The effect still settles, so a replay never derives again.
 #[tokio::test]
 async fn oversized_derived_class_is_counted_instead_of_written() {
-    const MEMBERS: usize = 145;
+    // 65 members derive 2,080 cohort pairs: past the budget, far under the
+    // old 10,000-row cap, so a budget back at the old scale writes them.
+    const MEMBERS: usize = 65;
     const PAIRS: usize = MEMBERS * (MEMBERS - 1) / 2;
     let (storage, members) = session_with_members(MEMBERS).await;
     let engine = Arc::new(ReasoningEngine::new(Arc::new(storage.clone_dyn()), 8, 3));
     let worker = tokio::spawn(engine.clone().run());
     let ids = || members.iter().map(|memory| memory.id).collect::<Vec<_>>();
     let key = "oversized-session-cohort";
+    let recorder = CounterRecorder::default();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
 
     engine
         .process_durable_session_wrapup(key.into(), ids())
@@ -286,6 +289,11 @@ async fn oversized_derived_class_is_counted_instead_of_written() {
     assert_eq!(report.skipped_rows, PAIRS);
     assert_eq!(report.committed_rows, 0);
     assert_eq!(report.commits, 0);
+    assert_eq!(
+        recorder.count("exocortex_reasoning_write_back_skipped_rows_total"),
+        PAIRS as u64,
+        "the skipped rows are counted on the metric the row names"
+    );
 
     storage.take_read_counts();
     let queries_before = storage.reasoning_query_counts();
@@ -1182,4 +1190,74 @@ async fn live_large_derived_set_commits_with_every_chunk_under_the_bound() {
         .expect("the pass reports what it did");
     assert_eq!((replay.committed_rows, replay.commits), (0, 0));
     worker.abort();
+}
+
+/// Counts every increment the metrics facade routes to a local recorder.
+#[derive(Clone, Default)]
+struct CounterRecorder {
+    counts: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+struct CapturedCounter(CounterRecorder, String);
+
+impl metrics::CounterFn for CapturedCounter {
+    fn increment(&self, value: u64) {
+        *self
+            .0
+            .counts
+            .lock()
+            .unwrap()
+            .entry(self.1.clone())
+            .or_default() += value;
+    }
+
+    fn absolute(&self, value: u64) {
+        self.0.counts.lock().unwrap().insert(self.1.clone(), value);
+    }
+}
+
+impl metrics::Recorder for CounterRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        metrics::Counter::from_arc(Arc::new(CapturedCounter(
+            self.clone(),
+            key.name().to_string(),
+        )))
+    }
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+impl CounterRecorder {
+    fn count(&self, name: &str) -> u64 {
+        self.counts.lock().unwrap().get(name).copied().unwrap_or(0)
+    }
 }
