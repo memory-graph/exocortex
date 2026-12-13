@@ -23,7 +23,7 @@ completed: 27 turned the named tests red, 12 left them green. Ten of the
 twelve are findings below; one ran the wrong tests for its clause (the
 right ones go red), one is an equivalent mutant.
 
-**Verdict: changes-requested.** 5 Blocking findings and 10 Advisory ones.
+**Verdict: changes-requested.** 5 Blocking findings and 11 Advisory ones.
 Three Blocking findings are regressions the cascade introduced on paths
 it rebuilt (the rollback, the cycle journal, one verify-clause); two are
 verify-clauses that do not fail without their fix.
@@ -154,6 +154,13 @@ verify-clauses that do not fail without their fix.
   `CHUNKED_COMMIT_ROWS / MEMORY_ROW_BODIES` as three locals
   (`service.rs:1941-1942`, `integration.rs:3956`, `reindex.rs:207`), and
   the same figure in prose (`service.rs:1809`, "21 memory rows").
+- **R15-16 — Dreams' local once-only delivery remembers one event per
+  region.** `on_writes_once` kept `last_local_write_event` as a single
+  id (`dreams/src/lib.rs:331`, `:600-607`): a redelivered effect counts
+  again whenever another effect's delivery lands between two of its
+  attempts, which D79's spaced retries make routine. Found while
+  strengthening R15-4's end-to-end test (its "delivered exactly once"
+  read 3 instead of 2).
 
 ## Mutation pass — what stayed green, and what it means
 
@@ -241,7 +248,7 @@ verification: orchestrator source pass plus the 39-run mutation pass (tier score
               agents unavailable — disclosed)
 ```
 
-34 lens candidates merged by root cause into the 15 findings above, with
+34 lens candidates merged by root cause into the 16 findings above, with
 the orchestrator's own (the stale lease clock, the dev-only ontology, the
 flaky live clause, the toolchain pin). None dropped without a named
 falsifier: the count-less `derive_run` mutant (equivalent), the unpinned

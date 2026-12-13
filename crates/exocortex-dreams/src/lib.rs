@@ -326,9 +326,10 @@ pub struct DreamsEngine<S: Storage> {
     /// Optional shared Redis transport used by every node to record committed
     /// writes and by the elected owner to acknowledge completed cycles.
     distributed_fire: Option<Arc<tokio::sync::Mutex<fire::RedisFireQueue>>>,
-    /// Last durably delivered local write event per region. Production uses
-    /// Redis for the same immediate-retry idempotency contract.
-    last_local_write_event: DashMap<RegionKey, SmolStr>,
+    /// Local write events delivered for a region and not yet settled. A
+    /// failed effect waits between attempts (D79), so another effect's
+    /// delivery can land between two of its attempts.
+    unsettled_local_write_events: DashMap<RegionKey, std::collections::HashSet<SmolStr>>,
     /// Distributed notification metadata retained until owner completion.
     distributed_notifications: DashMap<RegionKey, fire::FireMessage>,
     /// IN4 (audit): per-region last-cycle timestamp — the source
@@ -396,7 +397,7 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             counters: DashMap::new(),
             pending_regions: DashMap::new(),
             distributed_fire: None,
-            last_local_write_event: DashMap::new(),
+            unsettled_local_write_events: DashMap::new(),
             distributed_notifications: DashMap::new(),
             last_cycle_at: DashMap::new(),
             dreams_trigger,
@@ -563,9 +564,8 @@ impl<S: Storage + 'static> DreamsEngine<S> {
         Ok(())
     }
 
-    /// Deliver one stable post-ingest effect. Distributed delivery retains all
-    /// still-unacknowledged identities because claims may interleave; local
-    /// delivery is serialized and only needs its latest identity.
+    /// Deliver one stable post-ingest effect once: an identity stays
+    /// recorded until `settle_writes_once` reclaims it after its ack.
     pub async fn on_writes_once(
         &self,
         event_id: &str,
@@ -596,15 +596,15 @@ impl<S: Storage + 'static> DreamsEngine<S> {
                 .await?;
             return Ok(());
         }
-        if self
-            .last_local_write_event
-            .get(&region)
-            .is_some_and(|seen| seen.as_str() == event_id)
-        {
+        let mut unsettled = self
+            .unsettled_local_write_events
+            .entry(region.clone())
+            .or_default();
+        if !unsettled.insert(event_id.into()) {
             return Ok(());
         }
+        drop(unsettled);
         self.on_writes(region.clone(), memories, edges).await?;
-        self.last_local_write_event.insert(region, event_id.into());
         Ok(())
     }
 
@@ -637,12 +637,8 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             return Ok(());
         }
         for region in regions {
-            if self
-                .last_local_write_event
-                .get(&region)
-                .is_some_and(|seen| seen.as_str() == event_id)
-            {
-                self.last_local_write_event.remove(&region);
+            if let Some(mut unsettled) = self.unsettled_local_write_events.get_mut(&region) {
+                unsettled.remove(event_id);
             }
         }
         Ok(())
@@ -2278,6 +2274,34 @@ mod cycle_scheduling_tests {
         let counters = *engine.counters.get(&region).unwrap();
         assert_eq!(counters.memories_since_last_cycle, 2);
         assert_eq!(counters.edges_since_last_cycle, 3);
+    }
+
+    /// D79: a failed effect waits between attempts, so another effect's
+    /// delivery and its ack can land in between; the redelivery still
+    /// counts once.
+    #[tokio::test]
+    async fn a_redelivered_local_write_event_is_counted_once_across_another_event() {
+        let storage = storage();
+        let engine = engine(&storage);
+        let region = region();
+        engine
+            .on_writes_once("batch:waiting", 1, region.clone(), 1, 0)
+            .await
+            .unwrap();
+        engine
+            .on_writes_once("batch:healthy", 1, region.clone(), 1, 0)
+            .await
+            .unwrap();
+        engine
+            .settle_writes_once("batch:healthy", 1, false, vec![region.clone()])
+            .await
+            .unwrap();
+        engine
+            .on_writes_once("batch:waiting", 2, region.clone(), 1, 0)
+            .await
+            .unwrap();
+        let counters = *engine.counters.get(&region).unwrap();
+        assert_eq!(counters.memories_since_last_cycle, 2, "each event once");
     }
 
     #[tokio::test]
