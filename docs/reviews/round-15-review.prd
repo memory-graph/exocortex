@@ -258,3 +258,62 @@ log lines (no criterion names them), the test checker's literal `3`
 cost: 8 agents · lenses fired 8/9 (not fired: Migrations) · second
 opinion reserved for the closing pass · pass_type full · execution_mode
 standard
+
+## Closing addendum (2026-12-13)
+
+All 16 findings are fixed, each with a test that is red without it
+(mutation-checked on the fixed tree). One commit per finding, except
+where two findings share one path:
+
+| Finding | Commit | What changed | Red without it |
+|---|---|---|---|
+| R15-1 | `e647ad0` | `restore_fenced` reserves its LSNs and reads the clock per piece; pieces are cut by body weight (`RestoreRow`) and a row's parts stay together | `a_write_between_rollback_pieces_does_not_reject_the_restore` (one block for the whole rollback), `a_rollback_piece_after_lease_expiry_is_rejected` (one clock), `rollback_pieces_weigh_memory_rows_at_the_body_budget` (a memory restore weighing one), two unit tests |
+| R15-16 | `d6c50dd` | Dreams' local once-only delivery keeps every unsettled write identity per region | `a_redelivered_local_write_event_is_counted_once_across_another_event` |
+| R15-3, R15-4, R15-5, R15-9, R15-14 | `659dda3` | the schema-cache clause counts connections received; the D79 end-to-end test rides out a timed outage; the budget test sits just past the budget and reads the skipped-rows metric; a companion-weight unit test; a between-pieces failure test; a live anchored-restore bound; pins for the refusal-before-LSN, the retry defaults and the outbox gauges; the cancelled-read clause retries an erroring final read | ten mutations that stayed green before now go red (X1–X10 in the round's mutation log) |
+| R15-6 | `7ca6e95` | the ingest server maps the seam's `BatchTooLarge` to an ack rejecting every row with `ResourceLimitExceeded` | `a_batch_the_seam_refuses_is_answered_row_by_row_and_leaves_no_effect`, `wal_drain_moves_past_a_batch_the_store_refuses` |
+| R15-7 | `d3f7c0b` | `DreamsEngine::with_ontology`: the planner, the journal and the working set use the storage's ontology; the server passes it; a live Dreams suite over Falkor | `rollback_closes_the_companion_a_cycle_reopened_for_another_packs_edge` (live), `a_steps_pieces_weigh_another_packs_companions`, one unit test |
+| R15-2 | `b02e37a` | a piece's journal fragment carries only its own rows; a journal's fragments go when it completes | `a_commits_journal_fragment_carries_only_its_own_rows`, the fragment sizes in `large_steps_commit_in_bounded_journaled_chunks`, `a_settled_cycle_leaves_no_journal_fragments` (live) |
+| R15-8, R15-10 | `4317bc2` | a keyed commit a store guard stops gives its marker back and is reported; `_GovernedImport.key` is indexed | `a_keyed_commit_a_store_guard_stops_does_not_read_as_applied`, `connect_ensures_the_governed_import_key_index_once` |
+| R15-11, R15-12, R15-13, R15-15 | `9870c4e` and the final pass | comments the range made false are gone or true; the CLI-less-archive leg asserts nothing was staged; `exocortex-cli` is a declared binary and four binaries are named; `release.yml` pins 1.87.0; `MEMORY_ROWS_PER_COMMIT` | the installer leg without the installer's early refusal; the rest is not behavior |
+
+### The final pass
+
+An independent second opinion over the fix diff (`4d7e338..9870c4e`)
+raised seven candidates; six were kept and fixed in the closing commit,
+one is recorded as it stands:
+
+- **The cleanup commit had lost its `integration.rs` half.** A staging
+  mistake overwrote the working copy: the cancelled-read clause that
+  commit's message describes was not in the tree, and neither were that
+  file's comment cuts and its spelling of the quotient. Restored; the
+  clause cancels a quarter of the way into a read and counts only the
+  reads it actually cancelled.
+- **The rewritten D79 end-to-end test could outlive its own five-second
+  wait** on the drainer's backoff (derived, not measured). The allowance
+  is twenty seconds: a parked effect still runs it out.
+- **Fragments written before R15-2 were never reclaimed** — the
+  deletions matched only the completing cycle's id. Connect now reclaims
+  every fragment no active journal owns
+  (`connect_reclaims_journal_fragments_no_active_journal_owns`: red
+  without the sweep, red if the sweep ignores active journals). FalkorDB
+  rejects both `EXISTS { … }` and a node pattern inside `EXISTS(())`, so
+  the sweep is an `OPTIONAL MATCH` with a null test.
+- **The in-memory double kept a completed journal's restore.** It is
+  reset on completion, as the settle path already did.
+- **Two statements the cleanup made were not true** (the binary
+  declaration's comment; the quotient's second spelling — the lost edit).
+- **The keyed-commit live test awaited its hook with no bound.** It is
+  bounded like the rollback tests.
+- **Recorded, not changed:** a session wrapup of 171–256 memories is
+  wire-legal, and since R15-6 it is a terminal, surfaced WAL failure
+  where it used to be a silent permanent stall. Making it ingest at all
+  is the new row D89.
+
+The second opinion also noted, outside this round: a transport error on
+the very query that writes a keyed commit's marker still strands an
+applied marker with no rows (older than the range; R15-8 narrows it). It
+rides D89.
+
+### Validation of the closing tree
+
+Recorded in the plan's R15 row when the run finished.

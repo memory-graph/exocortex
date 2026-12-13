@@ -641,6 +641,7 @@ impl FalkorStorage {
         this.ensure_dreams_cycle_success_index().await?;
         this.ensure_relationship_assertion_id_index().await?;
         this.ensure_governed_import_key_index().await?;
+        this.reclaim_orphan_journal_fragments().await?;
         Ok(this)
     }
 
@@ -1049,6 +1050,16 @@ impl FalkorStorage {
 
     async fn ensure_governed_import_key_index(&self) -> Result<(), StorageError> {
         self.ensure_index("create_governed_import_key_index").await
+    }
+
+    async fn reclaim_orphan_journal_fragments(&self) -> Result<(), StorageError> {
+        self.run_template(
+            "reclaim_orphan_cycle_journal_fragments",
+            &serde_json::json!({}),
+            false,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn ensure_dreams_cycle_success_index(&self) -> Result<(), StorageError> {

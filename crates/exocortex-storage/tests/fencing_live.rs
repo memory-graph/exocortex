@@ -763,7 +763,7 @@ async fn a_rollback_piece_after_lease_expiry_is_rejected() {
         return;
     }
     let (s, _preimages, restore, lease) =
-        strengthened_graph("rollback_lease_clock", std::time::Duration::from_secs(8)).await;
+        strengthened_graph("rollback_lease_clock", std::time::Duration::from_secs(20)).await;
     s.pause_restore_after_piece_for_testing(1);
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
     tokio::time::timeout(

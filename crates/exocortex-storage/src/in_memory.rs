@@ -2356,6 +2356,7 @@ impl Storage for InMemoryStorage {
             ));
         }
         journal.state = CycleJournalState::Completed;
+        journal.restore = FencedRestore::default();
         Ok(())
     }
     async fn cycle_succeeded(&self, key: &LeaseKey, cycle_id: &str) -> Result<bool, StorageError> {

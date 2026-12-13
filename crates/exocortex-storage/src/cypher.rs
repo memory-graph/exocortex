@@ -2323,6 +2323,38 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // A journal's fragments go when it completes. A graph written before
+    // that still carries them, so each connect reclaims every fragment no
+    // active journal owns.
+    reg!(Template {
+        id: "reclaim_orphan_cycle_journal_fragments",
+        read_only: false,
+        required_params: &[],
+        cypher: r#"
+            MATCH (fragment:_CycleJournalFragment)
+            OPTIONAL MATCH (journal:_CycleJournal {
+                lease_key: fragment.lease_key, cycle_id: fragment.cycle_id, state: 'Active'
+            })
+            WITH fragment WHERE journal IS NULL
+            WITH collect(fragment) AS spent
+            FOREACH (row IN spent | DELETE row)
+            RETURN count(spent)
+        "#,
+    });
+
+    #[cfg(feature = "integration")]
+    reg!(Template {
+        id: "integration_seed_orphan_journal_fragment",
+        read_only: false,
+        required_params: &["lease_key", "cycle_id"],
+        cypher: r#"
+            CREATE (:_CycleJournalFragment {
+                lease_key: $lease_key, cycle_id: $cycle_id, fragment_id: -1,
+                restore_json: '{}'
+            })
+        "#,
+    });
+
     #[cfg(feature = "integration")]
     reg!(Template {
         id: "integration_cycle_journal_fragments",

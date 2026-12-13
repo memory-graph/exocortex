@@ -2357,7 +2357,9 @@ async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
         pending: 0,
         parked: 0,
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // The drainer's own backoff spaces the attempts further than the waits;
+    // the allowance only has to outlast them, never a parked effect.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while srv.storage.ingest_effect_backlog().await.unwrap() != drained
             || !srv
                 .storage

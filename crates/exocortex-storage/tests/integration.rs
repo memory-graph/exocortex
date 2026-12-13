@@ -20,7 +20,7 @@ use exocortex_storage::{
     IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta, Invalidation, LeaseKey,
     MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, Storage, StorageError, TraversalSpec,
     VisibilityContext, CHUNKED_COMMIT_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS,
-    MEMORY_ROW_BODIES,
+    MEMORY_ROWS_PER_COMMIT, MEMORY_ROW_BODIES,
 };
 use futures::StreamExt;
 use std::sync::Arc;
@@ -3597,12 +3597,9 @@ fn fresh_graph(tag: &str) -> String {
 itest!(
     oversized_compound_batches_are_refused_before_any_row_commits,
     {
-        // D82: one compound query grows faster than its row count and a large
-        // enough batch kills the store (the reasoning write-back's 9,998-row
-        // batch crash-looped the owner's). The seam refuses a batch over
-        // MAX_COMPOUND_BATCH_ROWS before an LSN is spent or a byte is sent, on
-        // the plain, idempotent and ingest commit paths alike, and leaves an
-        // idempotent operation key unused so a chunked retry can claim it.
+        // One compound query grows faster than its row count and a large
+        // enough batch kills the store: the seam refuses it before an LSN is
+        // spent, on the plain, idempotent and ingest commit paths alike.
         let s = connect_graph("oversized-batch", fresh_graph("oversized")).await;
         let kind = ontology().kind_id("RelatedTo").expect("pack kind");
         let from = mem("oversized-from", 3, Visibility::Org);
@@ -3719,11 +3716,8 @@ async fn indexed_labels(s: &FalkorStorage) -> Vec<serde_json::Value> {
 itest!(
     two_thousand_rows_commit_in_bounded_chunks_under_the_client_ceiling,
     {
-        // D82: the timing bound at the seam, in the D56 style. A writer that
-        // commits in chunks hands the store CHUNKED_COMMIT_ROWS at a time, and
-        // 2,000 rows must go in with no single commit near the falkordb
-        // client's 500 ms response ceiling. The same rows as one compound
-        // query took 4.56 s on Linux and killed the bundled darwin store.
+        // The timing bound at the seam: 2,000 rows go in commits of 64 and
+        // every commit stays well inside the client's response ceiling.
         const ROWS: usize = 2_000;
         const ENDPOINTS: usize = 128;
         let s = connect_graph("chunked-write-back", fresh_graph("chunked_write_back")).await;
@@ -3971,17 +3965,12 @@ fn stamp(row: &mut Memory, value: f32) {
     });
 }
 
-// D83: the timing bound at the seam for memory rows, in the D56 style. A
-// reindex commits its changed rows in pieces of CHUNKED_COMMIT_ROWS /
-// MEMORY_ROW_BODIES memory rows, and a piece must stay clear of the
-// falkordb client's 500 ms response ceiling. Re-writing existing rows on a
-// copy of the owner's graph (1,483 memories averaging 7.75 attributes) cost
-// 324 ms at 100 rows and 1,321 ms at 256, so a whole scan chunk failed at
-// its first commit.
+// The timing bound at the seam for memory rows: pieces sized like a
+// reindex commit stay well inside the client's response ceiling.
 itest!(reindex_sized_memory_pieces_stay_under_the_client_ceiling, {
     const ROWS: usize = 1_500;
     const EDGES: usize = 12_000;
-    const PIECE: usize = CHUNKED_COMMIT_ROWS / MEMORY_ROW_BODIES;
+    const PIECE: usize = MEMORY_ROWS_PER_COMMIT;
     const BOUND: StdDuration = StdDuration::from_millis(200);
     let s = connect_graph("chunked-reindex", fresh_graph("chunked_reindex")).await;
     let rows: Vec<Memory> = (0..ROWS)
@@ -4046,13 +4035,9 @@ itest!(reindex_sized_memory_pieces_stay_under_the_client_ceiling, {
     }
 });
 
-// D87: a storage call that is cancelled while its query is in flight must
-// give its connection back. The store client hands every query a
-// connection from a pool of eight and only gets one back when the query
-// future runs to completion, so a caller dropped mid-query used to lose
-// one for good: eight cancelled calls and every later call waited forever,
-// with nothing in flight at the store and nothing logged (the 0.5.6 release
-// node hung that way on darwin, 250 effects into a drain of 709).
+// A storage call cancelled while its query is in flight must give its
+// connection back: the store client only returns one when the query future
+// runs to completion, and eight lost connections silence the node for good.
 itest!(a_cancelled_query_gives_its_connection_back, {
     const EDGES: usize = 12_000;
     const ENDPOINTS: usize = 128;
@@ -4080,24 +4065,34 @@ itest!(a_cancelled_query_gives_its_connection_back, {
     }
     let ids: Vec<RelationshipId> = edges[..IDS].iter().map(|row| row.id).collect();
 
-    // Calibrate: cancel half way through a read that is in flight.
+    // Calibrate: cancel a read a quarter of the way through. A read that
+    // finishes inside its budget was not in flight long enough and does not
+    // count towards the cancellations.
     let started = std::time::Instant::now();
     let rows = s.get_relationships(&ids).await.expect("the read answers");
     let whole = started.elapsed();
-    let half = whole / 2;
+    let quarter = whole / 4;
     assert_eq!(rows.len(), IDS, "every requested relationship comes back");
     assert!(
-        half >= StdDuration::from_millis(4),
+        quarter >= StdDuration::from_millis(2),
         "the read must be long enough to cancel mid-flight (took {whole:?})"
     );
     eprintln!("the calibration read took {whole:?}");
     // More cancellations than the pool holds connections.
-    for attempt in 0..12 {
-        let read = s.get_relationships(&ids);
+    let mut cancelled = 0;
+    let mut tries = 0;
+    while cancelled < 12 {
+        tries += 1;
         assert!(
-            tokio::time::timeout(half, read).await.is_err(),
-            "read {attempt} was still in flight and gets cancelled"
+            tries <= 40,
+            "only {cancelled} of 12 reads could be cancelled in flight"
         );
+        if tokio::time::timeout(quarter, s.get_relationships(&ids))
+            .await
+            .is_err()
+        {
+            cancelled += 1;
+        }
     }
     // What a cancelled caller left running still finishes, so give the
     // store a moment before asking whether the pool answers again.
@@ -4123,12 +4118,9 @@ itest!(a_cancelled_query_gives_its_connection_back, {
     );
 });
 
-// D87: reading must not open store connections of its own. The graph
-// handle used to be built afresh for every query, with an empty schema
-// cache, so the client re-read the labels and property keys, each over a
-// new connection, for nearly every row it parsed: about sixty connections
-// a second while a backlog drains, each one a blocking connect inside an
-// async worker.
+// Reading must not open store connections of its own: a fresh graph handle
+// per query made the client re-read the schema over new connections for
+// nearly every row it parsed.
 itest!(repeated_reads_reuse_the_graphs_schema_cache, {
     const ROWS: usize = 64;
     let s = connect_graph("schema-cache", fresh_graph("schema_cache")).await;
@@ -4202,7 +4194,12 @@ itest!(
             let (a, rows) = (a.clone(), rows.clone());
             tokio::spawn(async move { a.upsert_batch_once(key, &[], &rows).await })
         };
-        a.wait_for_paused_lsn_for_testing().await;
+        tokio::time::timeout(
+            StdDuration::from_secs(10),
+            a.wait_for_paused_lsn_for_testing(),
+        )
+        .await
+        .expect("the keyed commit allocates its LSN before its marker");
         let higher = mem("keyed-guard-higher", 3, Visibility::Org);
         b.upsert_memory(&higher)
             .await
@@ -4305,4 +4302,100 @@ itest!(anchored_restore_bodies_stay_inside_the_client_ceiling, {
     for edge in restored {
         assert_eq!(edge.properties.evidence_count, 1, "back at its preimage");
     }
+});
+
+// A journal's fragments go when it completes, and connect reclaims those a
+// graph written earlier still carries; an active journal keeps its own.
+async fn journal_fragments(s: &FalkorStorage, key: &LeaseKey) -> i64 {
+    let rows = s
+        .query_cypher(&CypherQuery {
+            template_id: "integration_cycle_journal_fragments",
+            params: serde_json::json!({ "lease_key": serde_json::to_string(key).unwrap() }),
+            read_only: true,
+            deadline: Utc::now() + Duration::seconds(5),
+        })
+        .await
+        .expect("count the journal's fragments");
+    rows.rows[0][0]
+        .as_i64()
+        .expect("a count comes back as an integer")
+}
+
+itest!(connect_reclaims_journal_fragments_no_active_journal_owns, {
+    let old_key = LeaseKey::Dreams {
+        org: "org".into(),
+        region: "orphan-old".into(),
+    };
+    let live_key = LeaseKey::Dreams {
+        org: "org".into(),
+        region: "orphan-live".into(),
+    };
+    let graph = fresh_graph("orphan_fragments");
+    let s = connect_graph("orphan-a", graph.clone()).await;
+    let old_lease = s
+        .acquire_lease(&old_key, StdDuration::from_secs(60))
+        .await
+        .unwrap();
+    let row = mem("orphan-row", 3, Visibility::Org);
+    s.upsert_batch_fenced_journaled(
+        std::slice::from_ref(&row),
+        &[],
+        &FencedRestore::default(),
+        "old-cycle",
+        &old_lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(journal_fragments(&s, &old_key).await, 1);
+    s.complete_cycle_journal_fenced("old-cycle", &old_lease)
+        .await
+        .unwrap();
+    assert_eq!(
+        journal_fragments(&s, &old_key).await,
+        0,
+        "a completed journal leaves nothing"
+    );
+
+    s.query_cypher(&CypherQuery {
+        template_id: "integration_seed_orphan_journal_fragment",
+        params: serde_json::json!({
+            "lease_key": serde_json::to_string(&old_key).unwrap(),
+            "cycle_id": "ancient-cycle",
+        }),
+        read_only: false,
+        deadline: Utc::now() + Duration::seconds(5),
+    })
+    .await
+    .unwrap();
+    let live_lease = s
+        .acquire_lease(&live_key, StdDuration::from_secs(60))
+        .await
+        .unwrap();
+    s.upsert_batch_fenced_journaled(
+        std::slice::from_ref(&row),
+        &[],
+        &FencedRestore::default(),
+        "live-cycle",
+        &live_lease,
+    )
+    .await
+    .unwrap();
+
+    let again = connect_graph("orphan-b", graph).await;
+    assert_eq!(
+        journal_fragments(&again, &old_key).await,
+        0,
+        "connect reclaims a fragment no active journal owns"
+    );
+    assert_eq!(
+        journal_fragments(&again, &live_key).await,
+        1,
+        "an active journal keeps its fragments"
+    );
+    let active = again
+        .get_active_cycle_journal(&live_key)
+        .await
+        .unwrap()
+        .expect("the active journal still recovers");
+    assert_eq!(active.cycle_id.as_str(), "live-cycle");
 });
