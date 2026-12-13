@@ -269,17 +269,17 @@ where two findings share one path:
 |---|---|---|---|
 | R15-1 | `e647ad0` | `restore_fenced` reserves its LSNs and reads the clock per piece; pieces are cut by body weight (`RestoreRow`) and a row's parts stay together | `a_write_between_rollback_pieces_does_not_reject_the_restore` (one block for the whole rollback), `a_rollback_piece_after_lease_expiry_is_rejected` (one clock), `rollback_pieces_weigh_memory_rows_at_the_body_budget` (a memory restore weighing one), two unit tests |
 | R15-16 | `d6c50dd` | Dreams' local once-only delivery keeps every unsettled write identity per region | `a_redelivered_local_write_event_is_counted_once_across_another_event` |
-| R15-3, R15-4, R15-5, R15-9, R15-14 | `659dda3` | the schema-cache clause counts connections received; the D79 end-to-end test rides out a timed outage; the budget test sits just past the budget and reads the skipped-rows metric; a companion-weight unit test; a between-pieces failure test; a live anchored-restore bound; pins for the refusal-before-LSN, the retry defaults and the outbox gauges; the cancelled-read clause retries an erroring final read | ten mutations that stayed green before now go red (X1–X10 in the round's mutation log) |
+| R15-3, R15-4, R15-5, R15-9, R15-14 | `659dda3` | the schema-cache clause counts connections received; the D79 end-to-end test rides out a timed outage; the budget test sits just past the budget and reads the skipped-rows metric; a companion-weight unit test; a between-pieces failure test; a live anchored-restore bound; pins for the refusal-before-LSN, the retry defaults and the outbox gauges; the cancelled-read clause retries an erroring final read | the ten mutations that stayed green on the reviewed head now go red (table below) |
 | R15-6 | `7ca6e95` | the ingest server maps the seam's `BatchTooLarge` to an ack rejecting every row with `ResourceLimitExceeded` | `a_batch_the_seam_refuses_is_answered_row_by_row_and_leaves_no_effect`, `wal_drain_moves_past_a_batch_the_store_refuses` |
 | R15-7 | `d3f7c0b` | `DreamsEngine::with_ontology`: the planner, the journal and the working set use the storage's ontology; the server passes it; a live Dreams suite over Falkor | `rollback_closes_the_companion_a_cycle_reopened_for_another_packs_edge` (live), `a_steps_pieces_weigh_another_packs_companions`, one unit test |
 | R15-2 | `b02e37a` | a piece's journal fragment carries only its own rows; a journal's fragments go when it completes | `a_commits_journal_fragment_carries_only_its_own_rows`, the fragment sizes in `large_steps_commit_in_bounded_journaled_chunks`, `a_settled_cycle_leaves_no_journal_fragments` (live) |
 | R15-8, R15-10 | `4317bc2` | a keyed commit a store guard stops gives its marker back and is reported; `_GovernedImport.key` is indexed | `a_keyed_commit_a_store_guard_stops_does_not_read_as_applied`, `connect_ensures_the_governed_import_key_index_once` |
-| R15-11, R15-12, R15-13, R15-15 | `9870c4e` and the final pass | comments the range made false are gone or true; the CLI-less-archive leg asserts nothing was staged; `exocortex-cli` is a declared binary and four binaries are named; `release.yml` pins 1.87.0; `MEMORY_ROWS_PER_COMMIT` | the installer leg without the installer's early refusal; the rest is not behavior |
+| R15-11, R15-12, R15-13, R15-15 | `9870c4e` and `3739659` | comments the range made false are gone or true; the CLI-less-archive leg asserts nothing was staged; `exocortex-cli` is a declared binary and four binaries are named; `release.yml` pins 1.87.0; `MEMORY_ROWS_PER_COMMIT` | the installer leg without the installer's early refusal; the rest is not behavior |
 
 ### The final pass
 
 An independent second opinion over the fix diff (`4d7e338..9870c4e`)
-raised seven candidates; six were kept and fixed in the closing commit,
+raised seven candidates; six were kept and fixed in `3739659`,
 one is recorded as it stands:
 
 - **The cleanup commit had lost its `integration.rs` half.** A staging
@@ -314,6 +314,62 @@ the very query that writes a keyed commit's marker still strands an
 applied marker with no rows (older than the range; R15-8 narrows it). It
 rides D89.
 
+### Fix-side mutations
+
+Each fix's test was run against the behavior it guards, reverted one at a
+time on the fixed tree. 31 mutations: 29 red; two green by design (a
+dropped index refresh is not what the piece-weight test observes; one
+run was a no-op control).
+
+| Reversion | Red |
+|---|---|
+| LSNs reserved once for the whole rollback; the lease read against the rollback's start; a memory restore weighing one body | the three rollback live tests |
+| a Dreams step ignores a failed piece; forty SOLVES rows planned without companions | `a_step_that_fails_between_two_pieces_rolls_back_its_first`, `journaled_chunks_weigh_a_rows_inverse_companion` |
+| both restore lookups unanchored; the rollback as one commit | `anchored_restore_bodies_stay_inside_the_client_ceiling`, the three rollback live tests |
+| the budget constant back at 10,000; the skipped-rows metric gone; both claim waits ignored; the retry defaults zeroed; the gauges zeroed; the refusal after the LSN allocation | the five strengthened tests, each on its own clause |
+| a fresh graph handle per query; the query awaited in the caller's task | `repeated_reads_reuse_the_graphs_schema_cache`, `a_cancelled_query_gives_its_connection_back` |
+| settling one event forgets a region's other unsettled identities | `a_redelivered_local_write_event_is_counted_once_across_another_event` |
+| the seam refusal back to an internal error | `a_batch_the_seam_refuses_is_answered_row_by_row_and_leaves_no_effect`, `wal_drain_moves_past_a_batch_the_store_refuses` |
+| Dreams kept on the dev pack; the planner on the dev pack alone | `rollback_closes_the_companion_a_cycle_reopened_for_another_packs_edge` (live), `a_steps_pieces_weigh_another_packs_companions` |
+| every fragment carrying the whole journal; `restore_for` returning the whole journal; a settled or completed journal keeping its fragments | `large_steps_commit_in_bounded_journaled_chunks`, `a_commits_journal_fragment_carries_only_its_own_rows`, `a_settled_cycle_leaves_no_journal_fragments`, the live companion test |
+| a stopped keyed commit read as a replay; no marker key index; no sweep at connect; the sweep ignoring active journals | `a_keyed_commit_a_store_guard_stops_does_not_read_as_applied`, `connect_ensures_the_governed_import_key_index_once`, `connect_reclaims_journal_fragments_no_active_journal_owns` (both ways) |
+| the installer without its early CLI refusal | `scripts/test-release-installer.sh` (run on the host) |
+
 ### Validation of the closing tree
 
-Recorded in the plan's R15 row when the run finished.
+`3739659`, in the Linux build container against a scratch FalkorDB
+4.18.11 (the host toolchain runs, but a process-assessment queue under
+load slows every process start tens of times over; a storage
+`cargo check` did not finish in seven minutes):
+
+- fmt, workspace clippy (`-D warnings`), the workspace suite (882
+  passed, 0 failed, 2 ignored) and 25 doctest sections: green.
+- Every static xtask gate: green — kernel-purity, fingerprint (line 1
+  unmoved at `46282e1b…6554`), compatibility-policy, seam-inventory,
+  adapter-contract, gen-schemas, gen-playbook, no-llm, proto-sync,
+  signing-hygiene, metrics-hygiene, wire-standalone, dead-enforcement,
+  auth-coverage, artifact-equivalence, acceptance-coverage,
+  ontology-surfaces, write-path-parity.
+- storage-conformance with all three legs: in-memory, live Falkor and
+  live Redis fire PASS (160 tests).
+- The live storage set: 78 passed (integration 64, fencing_live 11,
+  fingerprint_migration 3). The live reasoning timing test and the live
+  Dreams suites (journal_live 2, fire_live 16): green.
+- On the host: `cargo deny check` (advisories, bans, licenses, sources)
+  and `scripts/test-release-installer.sh`.
+
+Not green or not executed, said plainly:
+
+- The k-hop SLO gate FAILS in the container: p50 355–358 µs against the
+  300 µs budget, on three runs. The pre-round commit `5c5115d` measures
+  357.5 µs in the same container, so this is the aarch64 VM, not this
+  round; the host cannot run it today.
+- deployment-acceptance stops at its installer leg in the container
+  (Linux-aarch64 unsupported); the installer script itself passes on
+  the host.
+- The live Postgres CDC suite and the Docker chaos harness were not run.
+
+`scripts/verify-release.sh` therefore did not exit 0 on this tree, and
+under the standing authorization's first precondition nothing was
+pushed: the ten commits are on local `main`, and the push and REL11
+wait on that run (or on the owner's go to push on the evidence above).
