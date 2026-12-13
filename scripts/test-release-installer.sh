@@ -256,7 +256,7 @@ if INSTALL_VERSION="$tag" \
   echo "installer accepted an archive with no command-line client" >&2
   exit 1
 fi
-test ! -e "$tmp/cargo-nocli/bin/exocortex-node"
-test ! -e "$tmp/cargo-nocli/bin/exocortex-mcp-client"
+# Refused before anything is staged: the install home is never created.
+test ! -e "$tmp/cargo-nocli"
 test ! -e "$tmp/skills-nocli/exocortex-config/SKILL.md"
 echo "release-installer ok: fixed HTTPS origin, failure-atomic install, tamper refusal, and skill and command-line-client fail-closed"

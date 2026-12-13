@@ -1827,8 +1827,8 @@ impl<S: Storage + 'static> IngestServer<S> {
     /// without vectors after an embedding failure) is committed as a new
     /// assertion carrying the fresh stamp; MCR² rejects mixed revisions
     /// (R-Mcr1), so a swap must reindex before the next Dreams cycle.
-    /// Committed in pieces that each cost one chunk budget (21 memory
-    /// rows), one audit event per piece; idempotent — a deterministic
+    /// Committed in pieces of `MEMORY_ROWS_PER_COMMIT` rows, one audit
+    /// event per piece; idempotent — a deterministic
     /// model re-embeds to identical vectors and re-runs change nothing.
     pub async fn reindex_embeddings(&self, actor: &str) -> Result<ReindexReport, String> {
         if self.embedder.is_none() {
@@ -1953,14 +1953,10 @@ impl<S: Storage + 'static> IngestServer<S> {
         )
         .as_bytes();
         let fingerprint = self.storage.ontology_fingerprint();
-        // D83: a scan chunk is 256 rows, and a commit of that many memory
-        // rows outlives the falkordb client's response ceiling on a real
-        // graph (1.3 s where it was measured), so the client reports a
-        // failure while the store goes on to commit. A memory row costs
-        // about three relationship rows (D84's commit plan weighs it the
-        // same way), so the rows land in pieces of one chunk budget.
-        const PIECE_ROWS: usize =
-            exocortex_storage::CHUNKED_COMMIT_ROWS / exocortex_storage::MEMORY_ROW_BODIES;
+        // A whole scan chunk of memory rows outlives the client's response
+        // ceiling on a real graph, and a memory row costs about three
+        // relationship rows, so the rows land in pieces of one chunk budget.
+        const PIECE_ROWS: usize = exocortex_storage::MEMORY_ROWS_PER_COMMIT;
         for piece in commit.chunks(PIECE_ROWS) {
             let audit = exocortex_storage::AuditEvent {
                 action: "reindex_embeddings".into(),
@@ -2387,8 +2383,8 @@ impl<S: Storage + 'static> IngestServer<S> {
     /// permits or losing crash-recovery state.
     pub async fn run_post_ingest_effects(self: Arc<Self>) {
         const CLAIM_LEASE_MS: i64 = 30_000;
-        // D74: only a different build resumes parked effects, so rebooting
-        // the same binary never re-runs work it already parked.
+        // A different build resumes parked effects at boot; the same build
+        // leaves that to their re-admission wait.
         const RESUME_BUILD: &str = env!("CARGO_PKG_VERSION");
         let mut delay = std::time::Duration::from_millis(25);
         let mut backlog_refreshed: Option<std::time::Instant> = None;
@@ -2486,10 +2482,9 @@ impl<S: Storage + 'static> IngestServer<S> {
                     match result {
                         Ok(()) => delay = std::time::Duration::from_millis(25),
                         Err(error) => {
-                            // D74: the claim is released and the attempt
-                            // counted, so one undeliverable effect parks
-                            // after a bound instead of holding every later
-                            // effect behind its expired lease.
+                            // The claim is released and the attempt counted,
+                            // so an undeliverable effect never holds every
+                            // later effect behind its expired lease.
                             self.record_failed_delivery(&effect, &claim_token, &error)
                                 .await;
                             tokio::time::sleep(delay).await;
@@ -2506,12 +2501,9 @@ impl<S: Storage + 'static> IngestServer<S> {
         }
     }
 
-    /// D74: a failed delivery releases its claim and counts one attempt.
-    /// An effect that keeps failing is parked and said once at ERROR;
-    /// the drainer then moves on to later effects. D79: the effect waits
-    /// before it may be claimed again, so a transient failure is retried
-    /// after a minute instead of burning its attempts within seconds, and a
-    /// parked effect is readmitted after its longer wait.
+    /// A failed delivery releases its claim and counts one attempt. An
+    /// effect that keeps failing parks after the bound and is readmitted
+    /// once its wait passes; the drainer moves on to later effects meanwhile.
     async fn record_failed_delivery(
         &self,
         effect: &PostIngestEffect,

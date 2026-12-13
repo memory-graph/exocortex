@@ -14,13 +14,11 @@ use crate::rules::{self, Edge, EntityFact, TagFact};
 
 const MAX_REASONING_NODES: usize = 512;
 const MAX_REASONING_EDGES: usize = 4096;
-/// D82: the largest number of relationships one rule class may derive in one
-/// pass. The classes are the two affinity rules (R7 and R9) together and
-/// every other rule together; a class over the budget is logged and counted
-/// instead of written, because a derivation that large says the neighborhood
-/// is too dense for the rule to mean anything. At 10,000 this cap let one
-/// pass hand the store a single compound query of about 10,000 bodies, which
-/// crash-looped the owner's store (D82).
+/// The largest number of relationships one rule class may derive in one
+/// pass (the two affinity rules together, every other rule together). A
+/// class over the budget is logged and counted instead of written: a
+/// derivation that large says the neighborhood is too dense for the rule to
+/// mean anything.
 const MAX_DERIVED_RELATIONSHIPS: usize = 2_000;
 /// Raw affinity pair facts (one fact per shared tag or entity) one pass
 /// folds into per-pair counts. A bound on the fold's work, not on what is

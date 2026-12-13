@@ -485,7 +485,7 @@ source/license coordinates ride the packaged `RUNTIME-MANIFEST.txt`.
   memory-graph v0.4.0`) triggers `.github/workflows/release.yml` —
   cross-platform release builds (macOS arm64 on `macos-15`, Intel on the
   native `macos-15-intel` runner, and Linux x64 on the `ubuntu-22.04`
-  builder) for all three binaries,
+  builder) for all four binaries (`exocortex-cli` since 0.5.6),
   sha256 checksums, and an
   auto-generated `install.sh` attached to the GitHub Release:
 

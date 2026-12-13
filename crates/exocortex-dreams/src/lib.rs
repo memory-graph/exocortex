@@ -21,6 +21,7 @@ use tracing::{info, instrument, warn};
 use exocortex_kernel::{Memory, MemoryId, Ontology, Provenance, Relationship, RelationshipId, LSN};
 use exocortex_storage::{
     FencedBatchCommit, FencedRestore, LeaseKey, RegionKey, Storage, CHUNKED_COMMIT_ROWS,
+    MEMORY_ROW_BODIES,
 };
 
 use mcr2::{
@@ -314,18 +315,17 @@ fn journaled_chunk_plan(
     memories: usize,
     relationship_weights: &[usize],
 ) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-    const MEMORY_BODIES: usize = exocortex_storage::MEMORY_ROW_BODIES;
     let mut plan = Vec::new();
     let mut memory_start = 0;
     let mut relationship_start = 0;
     let mut used = 0;
     for index in 0..memories {
-        if used > 0 && used + MEMORY_BODIES > CHUNKED_COMMIT_ROWS {
+        if used > 0 && used + MEMORY_ROW_BODIES > CHUNKED_COMMIT_ROWS {
             plan.push((memory_start..index, relationship_start..relationship_start));
             memory_start = index;
             used = 0;
         }
-        used += MEMORY_BODIES;
+        used += MEMORY_ROW_BODIES;
     }
     for (index, weight) in relationship_weights.iter().enumerate() {
         if used > 0 && used + weight > CHUNKED_COMMIT_ROWS {
@@ -1084,9 +1084,7 @@ impl<S: Storage + 'static> DreamsEngine<S> {
             Err(error) => {
                 if !journal.is_empty() {
                     self.rollback(journal, lease).await.map_err(|rollback| {
-                        anyhow::anyhow!(
-                            "cycle failed ({error}); atomic restore failed ({rollback})"
-                        )
+                        anyhow::anyhow!("cycle failed ({error}); rollback failed ({rollback})")
                     })?;
                     self.storage
                         .complete_cycle_journal_fenced(journal.cycle_id.as_str(), lease)

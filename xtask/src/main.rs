@@ -306,7 +306,12 @@ fn deployment_acceptance() -> Result<()> {
         &[],
     )?;
     let bin_dir = std::path::Path::new("target/debug").canonicalize()?;
-    for binary in ["exocortex-mcp-client", "exocortex-node", "exocortex-worker"] {
+    for binary in [
+        "exocortex-mcp-client",
+        "exocortex-cli",
+        "exocortex-node",
+        "exocortex-worker",
+    ] {
         let help = std::process::Command::new(bin_dir.join(binary))
             .arg("--help")
             .output()?;

@@ -52,6 +52,12 @@ metrics = { workspace = true }
 name = "exocortex-mcp-client"
 path = "src/main.rs"
 
+# Declared, not auto-discovered: the release archive and the installer
+# name this binary, and a renamed file must fail the build here.
+[[bin]]
+name = "exocortex-cli"
+path = "src/bin/exocortex-cli.rs"
+
 [dev-dependencies]
 exocortex-ingest = { workspace = true }
 tonic = { workspace = true }

@@ -380,9 +380,11 @@ async fn later_graph_row_failure_rolls_back_earlier_rows_live() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn fenced_restore_is_one_live_atomic_preimage_swap() {
+async fn fenced_restore_brings_the_whole_preimage_back_live() {
     if falkor_url().is_none() {
-        eprintln!("skipping fenced_restore_is_one_live_atomic_preimage_swap: FALKOR_URL not set");
+        eprintln!(
+            "skipping fenced_restore_brings_the_whole_preimage_back_live: FALKOR_URL not set"
+        );
         return;
     }
     use futures::StreamExt;

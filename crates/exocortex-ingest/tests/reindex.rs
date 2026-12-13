@@ -204,7 +204,7 @@ async fn reindex_restamps_a_swapped_graph_to_one_model() {
 #[tokio::test]
 async fn reindex_commits_changed_rows_in_bounded_pieces() {
     const ROWS: usize = 300;
-    let piece = exocortex_storage::CHUNKED_COMMIT_ROWS / exocortex_storage::MEMORY_ROW_BODIES;
+    let piece = exocortex_storage::MEMORY_ROWS_PER_COMMIT;
     let (storage, mut server) = server_with_rows(0).await;
     server.embedder = Some(Arc::new(SwappedModelEmbedder));
     for index in 0..ROWS {

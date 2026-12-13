@@ -80,18 +80,12 @@ pub struct ClaimedPostIngestEffect {
 
 /// Delivery attempts one post-ingest effect may fail before the drainer
 /// parks it and moves on to later effects (D74). One undeliverable effect
-/// must never hold the org's whole outbox behind it; parked work resumes
-/// when a different build starts, so a shipped fix heals it.
+/// must never hold the org's whole outbox behind it.
 pub const MAX_INGEST_EFFECT_ATTEMPTS: i64 = 5;
 
 /// How long a failed post-ingest effect waits before it may be claimed
-/// again (D79). Before this, the attempts were spaced only by the drainer's
-/// backoff, so five attempts landed within seconds and a transient failure (a
-/// store restart mid-delivery, a reasoning read that outlived the client's
-/// response ceiling under load) parked a deliverable effect until the next
-/// release. The retry wait is longer than a store restart and a Dreams
-/// cycle; a parked effect is readmitted after its wait with a fresh round of
-/// attempts, so parking delays an effect instead of losing it.
+/// again (D79). The retry wait outlives a store restart and a Dreams
+/// cycle; parking delays an effect instead of losing it to the next release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EffectRetryPolicy {
     /// Wait after a failed attempt of an effect that is not parked yet.
@@ -122,50 +116,39 @@ impl EffectRetryPolicy {
     }
 }
 
-/// D82: row count past which one compound batch can no longer be trusted to
-/// commit inside the falkordb client's 500 ms response ceiling (D58). The
-/// cost of a compound query grows faster than its row count: on FalkorDB
-/// 4.18.11 over the personal graph, 200 relationship bodies took 0.39-0.47 s
-/// and 400 took 1.26-1.43 s on Linux, and 500 took 0.56 s on the bundled
-/// darwin runtime. Batches past this bound are counted and logged before
-/// they are sent; they are not refused, because the ingest ceilings
-/// (`MAX_MEMORIES_PER_BATCH` plus its edge allowance) fit under the hard
-/// bound below and must keep working.
+/// Row count past which one compound batch may outlive the falkordb
+/// client's response ceiling (D58): the cost of a compound query grows
+/// faster than its row count. Batches past it are logged and sent, not
+/// refused, because the ingest ceilings fit under the hard bound below and
+/// must keep working.
 pub const CLIENT_SAFE_BATCH_ROWS: usize = 256;
 
-/// D82: the largest compound batch the Falkor adapter will send at all.
-/// Past the client-safe bound a batch merely fails at the caller; past this
-/// one it cannot commit under the ceiling on any platform measured, and on
-/// the bundled darwin runtime bodies in this band kill the store (500
-/// bodies survived, 750 and 2000 raised SIGILL). The reasoning write-back's
-/// 9,998-row batch, which crash-looped the owner's store, is the motivating
-/// caller; it now chunks (D82), and this bound refuses whatever still
-/// arrives oversized.
+/// The largest compound batch the Falkor adapter will send at all. Past
+/// the client-safe bound a batch merely fails at the caller; past this one
+/// it cannot commit under the ceiling on any platform measured, and on the
+/// bundled darwin runtime it kills the store.
 pub const MAX_COMPOUND_BATCH_ROWS: usize = 512;
 
-/// D82: the largest number of relationship rows, inverse companions counted,
-/// that a writer committing in chunks puts in one commit. One compound query
-/// costs more per row as it grows, so a chunk this size sits well inside the
-/// falkordb client's response ceiling on every supported runtime (64 bodies
-/// measured at roughly 50-70 ms on FalkorDB 4.18.11, against 162 ms for
-/// 100 and 435 ms for 200). The reasoning write-back commits by it.
+/// The largest number of relationship rows, inverse companions counted,
+/// that a writer committing in chunks puts in one commit. One compound
+/// query costs more per row as it grows; a commit this size sits well
+/// inside the client's response ceiling on every supported runtime.
 pub const CHUNKED_COMMIT_ROWS: usize = 64;
 
 /// How many store bodies a memory row costs against
-/// [`CHUNKED_COMMIT_ROWS`]: about three times a relationship row on
-/// FalkorDB (a 384-dimension vector and several more properties), so a
-/// writer committing memory rows in chunks fits
-/// `CHUNKED_COMMIT_ROWS / MEMORY_ROW_BODIES` of them in one commit. Dreams
-/// plans its commits by it (D84) and so does the embedding reindex (D83).
+/// [`CHUNKED_COMMIT_ROWS`]: about three times a relationship row (a
+/// 384-dimension vector and several more properties).
 pub const MEMORY_ROW_BODIES: usize = 3;
+
+/// How many memory rows fit in one chunked commit.
+pub const MEMORY_ROWS_PER_COMMIT: usize = CHUNKED_COMMIT_ROWS / MEMORY_ROW_BODIES;
 
 /// Unacknowledged post-ingest effects, split into claimable and parked.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IngestEffectBacklog {
     /// Unacknowledged effects, parked ones included.
     pub pending: u64,
-    /// Effects that exhausted `MAX_INGEST_EFFECT_ATTEMPTS` and wait for a
-    /// new build to resume.
+    /// Effects past `MAX_INGEST_EFFECT_ATTEMPTS`, waiting to be readmitted.
     pub parked: u64,
 }
 

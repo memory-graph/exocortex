@@ -55,9 +55,8 @@ pub enum StorageError {
     #[error("discovery proposal scope or fields do not match")]
     ProposalMismatch,
     /// A compound batch carried more rows than the store can commit (D82).
-    /// Refused before any LSN is allocated: a batch this large cannot commit
-    /// inside the client's response ceiling, and on some runtimes it kills
-    /// the store. The caller must commit in smaller batches.
+    /// Refused before any LSN is allocated; the caller must commit in
+    /// smaller batches.
     #[error("compound batch refused: {rows} rows exceed the {max}-row bound")]
     BatchTooLarge {
         /// Row count the caller supplied (inverse companions included).
