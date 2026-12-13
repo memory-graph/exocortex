@@ -1,0 +1,253 @@
+# Round 15 — review of the December cascade (2026-12-13)
+
+Scope: `ab5cced..f760e41` on `main` — D82 (`3be5723`, `e738a54`,
+`4f890f6`), D84 (`ccfd389`), D79 (`b04423b`), D81 (`f3a1bfa`), REL9
+(`0288bce`), D83 (`fe79dcf`), D87 (`057b79e`), D86 (`c8249b4`), REL10
+(`dcaf600`) and the two plan commits between them: 26 files, +2,611/−343.
+Nothing since round 14 (2026-10-02) had been reviewed.
+
+Method: the deep-pr-review-lean pass in branch mode over a detached
+worktree at `f760e41`, chat-only — ground truth computed once (a
+4,193-line diff; 24 hand-authored files, one generated golden at parity
+with the workspace version, one lockfile holding 27 version bumps and
+nothing else). Lenses ran as read-only agents over the same pinned
+artifacts (roster below); the tier-named agents are not installed in
+this runtime, so the complex lenses ran on the session model at its
+highest reasoning setting and the rest at the default (a disclosed cost).
+Verification was by source and, wherever a claim was about a test, by
+execution: a **mutation pass** reverted one production behavior at a
+time on the reviewed tree and ran the fix's named verify-clauses in the
+Linux build container (the host toolchain stalls in `dyld` under load,
+the condition the plan already records). 39 mutation runs compiled and
+completed: 27 turned the named tests red, 12 left them green. Ten of the
+twelve are findings below; one ran the wrong tests for its clause (the
+right ones go red), one is an equivalent mutant.
+
+**Verdict: changes-requested.** 5 Blocking findings and 10 Advisory ones.
+Three Blocking findings are regressions the cascade introduced on paths
+it rebuilt (the rollback, the cycle journal, one verify-clause); two are
+verify-clauses that do not fail without their fix.
+
+## Blocking findings
+
+- **R15-1 — a rollback is rejected whenever another ordered commit lands
+  between its pieces.** `restore_fenced` reserved ONE LSN block for every
+  piece (`crates/exocortex-storage/src/falkor.rs:4501` at the reviewed
+  head) and then sent each piece as its own query behind
+  `mutation_lsn_guard` for its slice (`cypher.rs:1572`
+  `WITH order WHERE order.value < $lsn`). Any writer that committed a
+  higher LSN while an earlier piece was still running — an ingest commit,
+  a reasoning chunk, a single-row write — made the next restore-bearing
+  piece return no row, and the rollback stopped as `FencedWriteRejected`,
+  misreported as a stale lease: journal left Active, region half rolled
+  back, no invalidation published, the same exposure on every retry.
+  Before the range one query evaluated the guard once. Two defects in the
+  same loop: every piece re-used the lease timestamp taken before the
+  first piece (`:4502`, `:4511`, `:4644`), and pieces were cut by
+  template part, not by the body budget, so a piece held 32 memory
+  restores (96 weighted bodies) and could split a memory's restore from
+  its index refresh (`:4557-4564`, `:4586-4590`). Found independently by
+  the correctness, security, performance and hazard lenses.
+- **R15-2 — every journaled piece re-stores the whole cycle journal, and
+  no fragment is ever deleted.** `commit_journaled` passes
+  `&journal.restore()` once per piece (`crates/exocortex-dreams/src/lib.rs:1825`)
+  and the adapter stores it as a new `_CycleJournalFragment`
+  (`falkor.rs:2232`, `cypher.rs:237-241`), so a step of N rows writes
+  pieces carrying 64, 128, … N preimages — N²/128 preimage
+  serializations where one fragment carried N before — and nothing
+  deletes the label (`cypher.rs:237` and `:251` are its only
+  occurrences). At the 50,000-row working-set bound that is about 19.6M
+  preimage serializations in one step, the last query alone embedding a
+  50,000-row literal, and an interrupted cycle of that size cannot be
+  recovered inside the client's 500 ms ceiling. Found independently by
+  the performance, hazard, architecture and acceptance lenses.
+- **R15-3 — D87's second verify-clause reads a counter the documented
+  harness never moves.** `repeated_reads_reuse_the_graphs_schema_cache`
+  observes `cmdstat_auth:calls` (`integration.rs:4119`,
+  `falkor.rs:1870`), which stays flat on a store whose URL carries no
+  password — every URL the repo documents. Mutation: with a fresh graph
+  handle per query both D87 live tests stayed green.
+- **R15-4 — three verify-clauses stay green under the reversion their row
+  names.** `transient_delivery_failures_are_retried_and_do_not_park_the_effect`
+  passes with BOTH claim waits ignored (D79's row names it as the
+  end-to-end fail-without-it; four failures then a success never parked
+  before D79 either). `oversized_derived_class_is_counted_instead_of_written`
+  passes with the budget constant back at 10,000 alone (145 members
+  derive 10,440 pairs, still "oversized"). D84's two named tests pass
+  when `journaled_chunks` stops counting inverse companions
+  (`dreams/src/lib.rs:257`: the integration test strengthens
+  `RelatedTo`, a bidirectional kind with no companion, and the unit test
+  feeds the plan literal weights).
+- **R15-5 — D84's two Falkor-only halves have no test that fails without
+  them.** Reverting the piecewise rollback to one commit, and both
+  anchored lookups to the unanchored scan (`cypher.rs:470-471`, `:562`),
+  left the whole live storage set green. Every `restore_fenced` call in
+  the suites carried at most 6 rows, so the piecewise path ran exactly
+  one piece, and no Dreams test fails a step between two pieces.
+
+## Advisory findings
+
+- **R15-6 — the seam refuses a legal session-flavored batch, and the
+  submit answers with an internal error that stalls the WAL drain.** A
+  session batch of n memories materializes 3n+1 rows (one grouping node,
+  one `InSession` edge per memory and its `HasMember` companion:
+  `crates/exocortex-ingest/src/service.rs:2083-2137`), so 171 or more
+  memories is refused with `BatchTooLarge`; `storage_retry` maps it to
+  `Status::internal` (`:1290-1304`), and the client's drain stops on any
+  submit error and returns, leaving the entry Pending for good
+  (`crates/exocortex-client/src/drain.rs:108-114`). The unit test pins
+  the "widest legal commit" as 256 + 2×64 = 384. No shipped producer
+  reaches it (the MCP tool caps a wrapup at 5 drafts); any registered
+  producer that declares the session flavor does.
+- **R15-7 — Dreams weighs and journals inverse companions against the dev
+  pack alone.** `dreams_ontology()` (`dreams/src/lib.rs:240-246`) is
+  `from_packs(vec![dev_v1])`, while the adapter expands companions from
+  the node's whole ontology (`falkor.rs:531-545`), which ships all three
+  packs. A piece of study- or mortgage-pack edges therefore carries up to
+  twice the budget, and — before the range — the journal never records
+  those companions: a rolled-back cycle leaves them strengthened, or
+  leaves behind a companion the cycle created.
+- **R15-8 — a chunk that commits no row is read as "already applied",
+  and the pass settles without it.** `upsert_batch_once` also returns
+  `Ok(false)` when the chunk's own query was refused after its marker
+  was written (`falkor.rs:2238-2279`: the import guard is the first
+  body), so `commit_write_back` (`engine.rs:712`) counts the rows as
+  zero and settles. Pre-existing for the single commit; the range adds
+  one window per chunk and the settle now blocks a redelivery.
+- **R15-9 — four stated clauses have no assertion**: the refusal "before
+  an LSN is spent" (moving it after the allocation stayed green), the
+  skipped-rows metric, the retry policy's defaults, and the two outbox
+  gauges' values (zeroing them stayed green).
+- **R15-10 — the marker label D82 multiplies is unindexed.** Each
+  write-back chunk adds a never-deleted `_GovernedImport` marker (up to
+  126 per pass where a pass added one), and every keyed commit scans the
+  label four times; there is no index on `_GovernedImport.key`.
+- **R15-11 — comments the range made false, and the incident retold at
+  every site.** False: `types.rs:130` "counted and logged" (nothing
+  counts), `trait_.rs:775-776` "share one storage linearization point"
+  beside the paragraph saying the adapter commits several,
+  `types.rs:167-168` and `service.rs:2346-2347` "waits for a new build"
+  (a parked effect is readmitted after fifteen minutes),
+  `service.rs:2465` "parked and said once at ERROR" (it re-parks every
+  nineteen minutes), the string `atomic restore failed`
+  (`dreams/src/lib.rs:1042`), and the live test named
+  `fenced_restore_is_one_live_atomic_preimage_swap`. Volume: 14.8% of
+  the range's added lines are comments, 143 against 395 code lines in
+  the storage sources; the D82/D84/D87 story (what used to happen, what
+  it cost, what killed the store) is retold at three to four sites each,
+  with figures the plan does not carry.
+- **R15-12 — installer and archive**: the CLI-less-archive leg passes
+  without the installer's early refusal (the staging loop fails closed
+  with the same observables); `exocortex-cli` reaches the archive by file
+  name with no `[[bin]]`, and `xtask`'s secret scan and
+  `docs/PUBLISHING.md` still name three binaries.
+- **R15-13 — `release.yml` pins toolchain 1.85.0** in both build jobs
+  while `rust-toolchain.toml` and `ci.yml` pin 1.87.0 (pre-existing;
+  the releases built, so the file pin has been winning).
+- **R15-14 — D87's first verify-clause is flaky under a whole-suite
+  run**: its final read failed on the client's 500 ms ceiling in 2 of 3
+  full live runs on Linux/aarch64 ("Could not connect to the server with
+  the provided address") while passing three times in isolation — D88's
+  class, not pool exhaustion; the test cannot tell the two apart.
+- **R15-15 — one commit-weight rule spelled five ways**: a local alias
+  for `MEMORY_ROW_BODIES` (`dreams/src/lib.rs:279`), the quotient
+  `CHUNKED_COMMIT_ROWS / MEMORY_ROW_BODIES` as three locals
+  (`service.rs:1941-1942`, `integration.rs:3956`, `reindex.rs:207`), and
+  the same figure in prose (`service.rs:1809`, "21 memory rows").
+
+## Mutation pass — what stayed green, and what it means
+
+| Reversion (one production behavior at a time) | Named tests | Result |
+|---|---|---|
+| claim ignores `effect_retry_at_ms` (live and in-memory) | `a_failed_effect_waits_out_its_retry…`, `a_parked_effect_is_readmitted…` | red |
+| readmission keeps the old attempt count; build-marker resume keeps the wait; either wait length swapped | the same two; `poison_effect_parks_and_only_a_new_build_resumes_it` | red |
+| BOTH claim waits ignored | `transient_delivery_failures_are_retried_and_do_not_park_the_effect` | **green** (R15-4) |
+| `EffectRetryPolicy::default()` waits nothing | every storage test that reads the policy | **green** (R15-9) |
+| one commit for the derived set; no settled-effect gate; companions free; constant chunk key; oversized class truncated | the four D82 reasoning tests + the pre-existing settlement test | red |
+| budget constant back at 10,000 | `oversized_derived_class_is_counted_instead_of_written` | **green** (R15-4) |
+| skipped-rows metric not incremented | the same | **green** (R15-9) |
+| refusal removed (unit and live); connect-time index removed; applied-key read broken | `compound_batch_bound_refuses…`, `oversized_compound_batches_are_refused…`, `connect_ensures_the_relationship_assertion_id_index_once`, `stable_operation_key_appends_derived_batch_once` | red |
+| refusal moved after the LSN block is allocated | `oversized_compound_batches_are_refused_before_any_row_commits` | **green** (R15-9) |
+| `derive_run` order-blind | `relationship_run_identity_is_content_and_order_sensitive` | red |
+| `derive_run` drops the member count | the same | green, an equivalent mutant: 16-byte ids need no count |
+| scan chunk as one commit; pieces of 64 rows | `reindex_commits_changed_rows_in_bounded_pieces` | red |
+| a Dreams step as one commit; the plan unbounded; the plan loses its tail | `large_steps_commit_in_bounded_journaled_chunks`, `journaled_commits_are_bounded_and_cover_every_row_once` | red |
+| `journaled_chunks` stops counting companions | both D84 tests | **green** (R15-4) |
+| rollback as ONE commit; both lookups unanchored | the whole live storage set | **green** (R15-5) |
+| gauge refresh back on the idle branch | `the_outbox_gauges_refresh_while_the_backlog_is_draining` | red |
+| both gauges always zero | the same | **green** (R15-9) |
+| query awaited in the caller's own task | `a_cancelled_query_gives_its_connection_back` | red |
+| fresh graph handle per query | `repeated_reads_reuse_the_graphs_schema_cache` | **green** (R15-3) |
+
+Every run above recompiled the touched crate; the first D87 run did not
+(a stale mtime through the bind mount) and graded a false green, so the
+runner now waits after each edit and flags a run without a compile.
+
+## Unverified questions — dispositions
+
+- **FalkorDB's `SET` order** (correctness): RETIRED by a run on 4.18.11 —
+  the retry-time items are evaluated against the pre-clause state
+  (attempt 3→4 waits the retry, 4→5 the re-admission), as the double does.
+- **The connect-time index on a large graph** (correctness, performance):
+  RETIRED by the owner's stack — the 0.5.7 node connected on its first
+  boot (17:03:52 on 12-12) and has run since.
+- **A query still waiting for a pooled connection after its caller is
+  dropped** (performance): RETIRED as the row's stated contract ("the
+  store answers it whether or not its caller is still waiting").
+- **The anchored purge with a missing endpoint** (performance): RETIRED
+  by `GRAPH.EXPLAIN` on 4.18.11 — the plan is `Expand Into` between the
+  two bound nodes; a NULL endpoint yields nothing and does not degrade
+  to the walk D84 removed.
+- **The store half of R15-1** (hazard): SETTLED by the mutation — with
+  one block for the whole rollback and a write between pieces 1 and 2,
+  the restore is rejected.
+- **Which mutation the D82 row's claim ran** (tests), **the credential
+  shape of the author's store** (tests), **whether a shipped producer
+  sends large session batches** (hazard): SETTLED by the mutation pass
+  and by reading (R15-4, R15-3, R15-6).
+- **Whether the trait doc's first sentence was meant to stand**
+  (cleanup): SETTLED by hard rule 8 — the `(R6-B10)` reference stays,
+  the false sentence goes, and deviation 24 already records the
+  conflict.
+- **Carried, each with its check**: the serialized size of one preimage
+  and the step size at which a piece outlives the ceiling (hazard,
+  performance: time a piece whose fragment carries 5,000 / 20,000 /
+  50,000 preimages); how many live non-Computed edges one Dreams region
+  holds on the owner's graph (performance: count edges per
+  `(project, memory_type)` on a copy); how often "mutation LSN … lost
+  graph commit ordering" appears in the node log (hazard: grep the
+  drain logs) — the frequency of R15-8; the largest batch a pack action
+  hands `upsert_batch_audited` (hazard: size `pack_verbs.rs:435`
+  against the 512-row seam); and whether `semver-checks` belongs in the
+  release gate, since the range added a parameter to a public trait
+  method and a variant to a public enum and shipped both as patch
+  releases (architecture — the owner's call).
+
+## Lens roster and cost
+
+```
+1 Correctness   complex  fired 4 findings        (child agent)
+2 Security      standard fired 1 finding         (child agent)
+3 Tests         complex  fired 7 findings        (child agent)
+4 Migrations    simple   not fired (no drizzle/, migration or *.sql paths)
+5 Performance   standard fired 2 findings        (child agent)
+6 Architecture  simple   fired 5 findings        (child agent)
+7 Product/AC    complex  fired 5 findings, 43 of 48 criteria Met by reading (child agent)
+8 Cleanup       standard fired 4 findings        (child agent)
+9 Hazard-grid   complex  fired 6 findings · grid partial: 5 of 150 cells not
+                          examined (each a two-writer race inside the store) (child agent)
+preflight: comment-ratio 14.8% · scanners self-gated (LoanLight-only) · 0 hits
+verification: orchestrator source pass plus the 39-run mutation pass (tier scorer
+              agents unavailable — disclosed)
+```
+
+34 lens candidates merged by root cause into the 15 findings above, with
+the orchestrator's own (the stale lease clock, the dev-only ontology, the
+flaky live clause, the toolchain pin). None dropped without a named
+falsifier: the count-less `derive_run` mutant (equivalent), the unpinned
+log lines (no criterion names them), the test checker's literal `3`
+(it pins the value).
+
+cost: 8 agents · lenses fired 8/9 (not fired: Migrations) · second
+opinion reserved for the closing pass · pass_type full · execution_mode
+standard
