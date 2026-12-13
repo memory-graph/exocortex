@@ -771,15 +771,13 @@ pub trait Storage: Send + Sync + 'static {
         id: &MemoryId,
         lease: &OwnerLease,
     ) -> crate::Result<CommitRecord>;
-    /// Atomically restore the semantic preimage of an owner cycle and
-    /// physically remove only rows that cycle created. The fence check and
-    /// the complete restore share one storage linearization point (R6-B10).
-    /// D84: the Falkor adapter applies the restore as several small commits,
-    /// each fenced by the same lease check, because one commit with every
-    /// body was a single query that ran for tens of seconds on the owner's
-    /// graph. Every restore body is idempotent (it acts only on rows the
-    /// cycle still owns), so a restore interrupted between commits is
-    /// completed by its next attempt while the journal stays active.
+    /// Restore the semantic preimage of an owner cycle and physically
+    /// remove only rows that cycle created. The Falkor adapter applies the
+    /// restore as several small commits, each fenced by the lease check at
+    /// its own time (R6-B10): every restore body is idempotent (it acts only
+    /// on rows the cycle still owns), so a restore interrupted between
+    /// commits is completed by its next attempt while the journal stays
+    /// active.
     async fn restore_fenced(
         &self,
         restore: &FencedRestore,

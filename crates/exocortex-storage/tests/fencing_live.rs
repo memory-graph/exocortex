@@ -11,7 +11,10 @@ use exocortex_kernel::{
 };
 use exocortex_pack_dev_v1::pack_def;
 use exocortex_storage::types::LeaseKey;
-use exocortex_storage::{CypherQuery, FalkorStorage, FencedRestore, Storage, StorageError};
+use exocortex_storage::{
+    CypherQuery, FalkorStorage, FencedRestore, Storage, StorageError, CHUNKED_COMMIT_ROWS,
+    MEMORY_ROW_BODIES,
+};
 use std::sync::Arc;
 
 fn falkor_url() -> Option<String> {
@@ -625,4 +628,209 @@ async fn fenced_restore_preserves_live_concurrent_versions() {
         }
     }
     assert_eq!(found.unwrap().properties.evidence_count, 99);
+}
+
+async fn lease_for(
+    s: &FalkorStorage,
+    tag: &str,
+    ttl: std::time::Duration,
+) -> exocortex_storage::OwnerLease {
+    s.acquire_lease(
+        &LeaseKey::Dreams {
+            org: "org".into(),
+            region: tag.into(),
+        },
+        ttl,
+    )
+    .await
+    .unwrap()
+}
+
+/// A graph whose cycle strengthened two hundred edges under a lease, with
+/// the preimages and owned versions a rollback needs.
+async fn strengthened_graph(
+    tag: &str,
+    ttl: std::time::Duration,
+) -> (
+    Arc<FalkorStorage>,
+    Vec<Relationship>,
+    FencedRestore,
+    exocortex_storage::OwnerLease,
+) {
+    let url = falkor_url().expect("FALKOR_URL set (checked by the itest gate)");
+    let s = Arc::new(
+        falkor_on_graph(
+            &url,
+            &format!("fencing_live_{tag}_{}", std::process::id()),
+            "fence-node",
+        )
+        .await,
+    );
+    const ROWS: usize = 200;
+    let ontology = exocortex_kernel::Ontology::from_packs(vec![pack_def()]).unwrap();
+    let target_memory = mem(250);
+    let target = target_memory.id;
+    let mut seed_memories: Vec<Memory> = (0..ROWS).map(|index| mem(index as u8)).collect();
+    seed_memories.push(target_memory);
+    let mut preimages: Vec<Relationship> = Vec::new();
+    for endpoint in &seed_memories[..ROWS] {
+        let edge = rel(endpoint.id, target);
+        preimages.push(edge.clone());
+        preimages.push(exocortex_kernel::materialize_inverse(&ontology, &edge).unwrap());
+    }
+    for chunk in seed_memories.chunks(25) {
+        s.upsert_batch(chunk, &[]).await.unwrap();
+    }
+    for chunk in preimages.chunks(64) {
+        s.upsert_batch(&[], chunk).await.unwrap();
+    }
+    let lease = lease_for(&s, tag, ttl).await;
+    let changed: Vec<Relationship> = preimages
+        .iter()
+        .map(|edge| {
+            let mut edge = edge.clone();
+            edge.properties.evidence_count += 5;
+            edge
+        })
+        .collect();
+    let mut owned_relationship_lsns =
+        std::collections::BTreeMap::<RelationshipId, std::collections::BTreeSet<u64>>::new();
+    for chunk in changed.chunks(64) {
+        let cycle = s.upsert_batch_fenced(&[], chunk, &lease).await.unwrap();
+        owned_relationship_lsns.extend(cycle.relationship_lsns);
+    }
+    let restore = FencedRestore {
+        relationships: preimages.clone(),
+        owned_relationship_lsns,
+        ..FencedRestore::default()
+    };
+    (s, preimages, restore, lease)
+}
+
+async fn rollback_in_a_task(
+    s: Arc<FalkorStorage>,
+    restore: &FencedRestore,
+    lease: &exocortex_storage::OwnerLease,
+) -> tokio::task::JoinHandle<Result<Vec<exocortex_storage::CommitRecord>, StorageError>> {
+    let (restore, lease) = (restore.clone(), lease.clone());
+    tokio::spawn(async move { s.restore_fenced(&restore, &lease).await })
+}
+
+/// R15: a rollback reserves its LSNs per piece. One block reserved for the
+/// whole rollback was overtaken by any concurrent write's higher LSN, and
+/// the ordering guard then dropped every later piece as a stale lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_between_rollback_pieces_does_not_reject_the_restore() {
+    if falkor_url().is_none() {
+        eprintln!("skipping a_write_between_rollback_pieces_does_not_reject_the_restore: FALKOR_URL not set");
+        return;
+    }
+    let (s, preimages, restore, lease) =
+        strengthened_graph("rollback_pieces", std::time::Duration::from_secs(60)).await;
+    s.pause_restore_after_piece_for_testing(1);
+    let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
+    s.wait_for_paused_restore_piece_for_testing().await;
+    s.upsert_batch(&[mem(251)], &[])
+        .await
+        .expect("a concurrent write commits a higher LSN");
+    s.release_paused_restore_piece_for_testing();
+    rollback
+        .await
+        .unwrap()
+        .expect("a write between two pieces does not reject the rollback");
+
+    let ids: Vec<RelationshipId> = preimages.iter().map(|edge| edge.id).collect();
+    let restored = s.get_relationships(&ids).await.unwrap();
+    assert_eq!(restored.len(), preimages.len(), "every row is back");
+    for edge in &restored {
+        assert_eq!(edge.properties.evidence_count, 1, "at its preimage");
+    }
+}
+
+/// A rollback piece checks the lease against its own time, not the time the
+/// rollback started: a lease that expires between pieces rejects the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_piece_after_lease_expiry_is_rejected() {
+    if falkor_url().is_none() {
+        eprintln!("skipping a_rollback_piece_after_lease_expiry_is_rejected: FALKOR_URL not set");
+        return;
+    }
+    let (s, _preimages, restore, lease) =
+        strengthened_graph("rollback_lease_clock", std::time::Duration::from_secs(8)).await;
+    s.pause_restore_after_piece_for_testing(1);
+    let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
+    s.wait_for_paused_restore_piece_for_testing().await;
+    let left = (lease.expires_at - Utc::now())
+        .to_std()
+        .expect("the lease is still live after one piece");
+    tokio::time::sleep(left + std::time::Duration::from_millis(300)).await;
+    s.release_paused_restore_piece_for_testing();
+    let error = rollback
+        .await
+        .unwrap()
+        .expect_err("a piece after the lease expired is rejected");
+    assert!(
+        matches!(error, StorageError::FencedWriteRejected { .. }),
+        "as a stale lease, got {error:?}"
+    );
+}
+
+/// A rollback piece is cut by the body budget: forty memory restores land
+/// four bodies apart, sixteen to a piece.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_pieces_weigh_memory_rows_at_the_body_budget() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping rollback_pieces_weigh_memory_rows_at_the_body_budget: FALKOR_URL not set"
+        );
+        return;
+    }
+    let url = falkor_url().expect("FALKOR_URL set (checked by the itest gate)");
+    let s = Arc::new(
+        falkor_on_graph(
+            &url,
+            &format!("fencing_live_rollback_weight_{}", std::process::id()),
+            "fence-node",
+        )
+        .await,
+    );
+    const ROWS: usize = 40;
+    const PER_PIECE: usize = CHUNKED_COMMIT_ROWS / (MEMORY_ROW_BODIES + 1);
+    let preimages: Vec<Memory> = (0..ROWS).map(|index| mem(index as u8)).collect();
+    for chunk in preimages.chunks(21) {
+        s.upsert_batch(chunk, &[]).await.unwrap();
+    }
+    let lease = lease_for(&s, "rollback-weight", std::time::Duration::from_secs(60)).await;
+    let changed: Vec<Memory> = preimages
+        .iter()
+        .map(|memory| {
+            let mut memory = memory.clone();
+            memory.recorded_at += chrono::Duration::hours(1);
+            memory
+        })
+        .collect();
+    let cycle = s.upsert_batch_fenced(&changed, &[], &lease).await.unwrap();
+    let restore = FencedRestore {
+        memories: preimages.clone(),
+        owned_memory_lsns: cycle.memory_lsns,
+        ..FencedRestore::default()
+    };
+
+    s.pause_restore_after_piece_for_testing(1);
+    let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
+    s.wait_for_paused_restore_piece_for_testing().await;
+    for (index, memory) in preimages.iter().enumerate() {
+        let stored = s.get_memory(&memory.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.recorded_at == memory.recorded_at,
+            index < PER_PIECE,
+            "after one piece only its {PER_PIECE} rows are restored"
+        );
+    }
+    s.release_paused_restore_piece_for_testing();
+    rollback.await.unwrap().unwrap();
+    for memory in &preimages {
+        let stored = s.get_memory(&memory.id).await.unwrap().unwrap();
+        assert_eq!(stored.recorded_at, memory.recorded_at, "every row restored");
+    }
 }

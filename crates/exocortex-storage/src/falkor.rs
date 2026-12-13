@@ -90,6 +90,12 @@ pub struct FalkorStorage {
     lsn_paused: tokio::sync::Notify,
     #[cfg(feature = "integration")]
     lsn_release: tokio::sync::Notify,
+    #[cfg(feature = "integration")]
+    pause_after_restore_piece: std::sync::atomic::AtomicUsize,
+    #[cfg(feature = "integration")]
+    restore_piece_paused: tokio::sync::Notify,
+    #[cfg(feature = "integration")]
+    restore_piece_release: tokio::sync::Notify,
 }
 
 /// Encode a param value as a Cypher literal for the `CYPHER k=v` prefix the
@@ -608,6 +614,12 @@ impl FalkorStorage {
             lsn_paused: tokio::sync::Notify::new(),
             #[cfg(feature = "integration")]
             lsn_release: tokio::sync::Notify::new(),
+            #[cfg(feature = "integration")]
+            pause_after_restore_piece: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "integration")]
+            restore_piece_paused: tokio::sync::Notify::new(),
+            #[cfg(feature = "integration")]
+            restore_piece_release: tokio::sync::Notify::new(),
         };
         let graphs = this
             .client
@@ -2454,6 +2466,200 @@ impl FalkorStorage {
         self.publish_batch(&invalidations).await;
         Ok(IngestCommitOutcome::Committed { records, settled })
     }
+}
+
+/// One row of a rollback: a cycle-created row to purge or a preimage to
+/// restore, with the cycle-written versions it may act on. A row's parts
+/// always land in the same commit.
+enum RestoreRow {
+    PurgeRelationship {
+        relationship: Box<Relationship>,
+        owned_lsns: serde_json::Value,
+    },
+    PurgeMemory {
+        id: MemoryId,
+        owned_lsns: serde_json::Value,
+    },
+    RestoreMemory {
+        memory: Box<Memory>,
+        owned_lsns: serde_json::Value,
+        label: String,
+    },
+    RestoreRelationship {
+        relationship: Box<Relationship>,
+        owned_lsns: serde_json::Value,
+    },
+}
+
+impl RestoreRow {
+    /// Store bodies this row costs against the chunk budget. A memory row
+    /// weighs what its upsert weighs and its index refresh one more.
+    fn weight(&self) -> usize {
+        match self {
+            Self::PurgeRelationship { .. } | Self::RestoreRelationship { .. } => 1,
+            Self::PurgeMemory { .. } => 2,
+            Self::RestoreMemory { .. } => MEMORY_ROW_BODIES + 1,
+        }
+    }
+
+    fn parts(
+        &self,
+        storage: &FalkorStorage,
+        lsn: u64,
+    ) -> Result<Vec<(&'static str, serde_json::Value)>, StorageError> {
+        Ok(match self {
+            Self::PurgeRelationship {
+                relationship,
+                owned_lsns,
+            } => vec![(
+                "batch_purge_relationship_if_current",
+                serde_json::json!({
+                    "rel_id": hex(&relationship.id.0),
+                    "from": hex(&relationship.from.0),
+                    "to": hex(&relationship.to.0),
+                    "kind_label": storage.kind_label(relationship.kind)?,
+                    "owned_lsns": owned_lsns,
+                }),
+            )],
+            Self::PurgeMemory { id, owned_lsns } => vec![
+                (
+                    "batch_purge_memory_if_current",
+                    serde_json::json!({ "id": hex(&id.0), "owned_lsns": owned_lsns }),
+                ),
+                (
+                    "refresh_memory_attribute_index",
+                    serde_json::json!({ "id": hex(&id.0) }),
+                ),
+            ],
+            Self::RestoreMemory {
+                memory,
+                owned_lsns,
+                label,
+            } => {
+                let mut params = storage.memory_params(memory, lsn, label);
+                params["owned_lsns"] = owned_lsns.clone();
+                params["preimage_lsn"] = serde_json::json!(memory.lsn.value);
+                vec![
+                    ("batch_restore_memory_if_current", params),
+                    (
+                        "refresh_memory_attribute_index",
+                        serde_json::json!({ "id": hex(&memory.id.0) }),
+                    ),
+                ]
+            }
+            Self::RestoreRelationship {
+                relationship,
+                owned_lsns,
+            } => vec![(
+                "batch_restore_relationship_if_current",
+                serde_json::json!({
+                    "rel_id": hex(&relationship.id.0),
+                    "owned_lsns": owned_lsns,
+                    "preimage_lsn": relationship.lsn.value,
+                    "from": hex(&relationship.from.0),
+                    "to": hex(&relationship.to.0),
+                    "kind_label": storage.kind_label(relationship.kind)?,
+                    "props_json": FalkorStorage::props_json(relationship, lsn),
+                    "visibility": relationship.visibility as u8,
+                    "valid_from": relationship.valid_from.to_rfc3339(),
+                    "valid_until": relationship.valid_until.map(|time| time.to_rfc3339()),
+                    "invalidated_by": relationship.invalidated_by.map(|id| hex(&id.0)),
+                    "recorded_at": relationship.recorded_at.to_rfc3339(),
+                    "lsn": lsn,
+                }),
+            )],
+        })
+    }
+
+    fn invalidation(&self, lsn: u64) -> Invalidation {
+        match self {
+            Self::PurgeRelationship { relationship, .. }
+            | Self::RestoreRelationship { relationship, .. } => {
+                Invalidation::RelationshipUpserted {
+                    id: relationship.id,
+                    from: relationship.from,
+                    to: relationship.to,
+                    kind: relationship.kind,
+                    lsn,
+                }
+            }
+            Self::PurgeMemory { id, .. } => Invalidation::MemoryUpserted { id: *id, lsn },
+            Self::RestoreMemory { memory, .. } => {
+                Invalidation::MemoryUpserted { id: memory.id, lsn }
+            }
+        }
+    }
+}
+
+/// Which rollback rows go into each commit: fill a piece to
+/// `CHUNKED_COMMIT_ROWS` bodies, never splitting a row's own parts.
+fn restore_piece_plan(weights: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut plan = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, weight) in weights.iter().enumerate() {
+        if used > 0 && used + weight > CHUNKED_COMMIT_ROWS {
+            plan.push(start..index);
+            start = index;
+            used = 0;
+        }
+        used += weight;
+    }
+    if start < weights.len() {
+        plan.push(start..weights.len());
+    }
+    plan
+}
+
+/// The rollback's rows in store order: purge what the cycle created, then
+/// restore what it changed, memories before the relationships that need
+/// their endpoints.
+fn restore_rows(
+    storage: &FalkorStorage,
+    restore: &FencedRestore,
+) -> Result<Vec<RestoreRow>, StorageError> {
+    let mut rows = Vec::new();
+    for relationship in &restore.created_relationships {
+        if let Some(owned) = restore.owned_relationship_lsns.get(&relationship.id) {
+            rows.push(RestoreRow::PurgeRelationship {
+                relationship: Box::new(relationship.clone()),
+                owned_lsns: serde_json::json!(owned),
+            });
+        }
+    }
+    for memory in &restore.created_memories {
+        if let Some(owned) = restore.owned_memory_lsns.get(&memory.id) {
+            rows.push(RestoreRow::PurgeMemory {
+                id: memory.id,
+                owned_lsns: serde_json::json!(owned),
+            });
+        }
+    }
+    for memory in &restore.memories {
+        if let Some(owned) = restore.owned_memory_lsns.get(&memory.id) {
+            let label = storage
+                .ontology
+                .memory_type_names
+                .get(memory.memory_type as usize)
+                .ok_or_else(|| {
+                    StorageError::Backend(format!("bad memory_type {}", memory.memory_type))
+                })?;
+            rows.push(RestoreRow::RestoreMemory {
+                memory: Box::new(memory.clone()),
+                owned_lsns: serde_json::json!(owned),
+                label: label.to_string(),
+            });
+        }
+    }
+    for relationship in &restore.relationships {
+        if let Some(owned) = restore.owned_relationship_lsns.get(&relationship.id) {
+            rows.push(RestoreRow::RestoreRelationship {
+                relationship: Box::new(relationship.clone()),
+                owned_lsns: serde_json::json!(owned),
+            });
+        }
+    }
+    Ok(rows)
 }
 
 #[async_trait]
@@ -4470,186 +4676,57 @@ impl Storage for FalkorStorage {
         restore: &FencedRestore,
         lease: &OwnerLease,
     ) -> Result<Vec<CommitRecord>, StorageError> {
-        let total = restore
-            .created_relationships
-            .iter()
-            .filter(|relationship| {
-                restore
-                    .owned_relationship_lsns
-                    .contains_key(&relationship.id)
-            })
-            .count()
-            + restore
-                .created_memories
-                .iter()
-                .filter(|memory| restore.owned_memory_lsns.contains_key(&memory.id))
-                .count()
-            + restore
-                .memories
-                .iter()
-                .filter(|memory| restore.owned_memory_lsns.contains_key(&memory.id))
-                .count()
-            + restore
-                .relationships
-                .iter()
-                .filter(|relationship| {
-                    restore
-                        .owned_relationship_lsns
-                        .contains_key(&relationship.id)
-                })
-                .count();
-        let block = self.next_lsn_block(total).await?;
-        let now = Utc::now();
-        let mut next = block.start;
-        let mut parts = vec![(
-            "lease_fence_guard",
-            serde_json::json!({
-                "lease_key": serde_json::to_string(&lease.key)
-                    .map_err(|error| StorageError::Backend(error.to_string()))?,
-                "token": lease.fencing_token.as_str(),
-                "epoch": lease.epoch,
-                "now_ms": now.timestamp_millis(),
-            }),
-        )];
-        let mut records = Vec::with_capacity(total);
-        let mut invalidations = Vec::with_capacity(total);
-        let mut push_record = |lsn| {
-            records.push(CommitRecord {
-                lsn,
-                committed_at: now,
-                node_id: None,
-                edge_id: None,
-            });
-        };
-
-        for relationship in &restore.created_relationships {
-            let Some(owned_lsns) = restore.owned_relationship_lsns.get(&relationship.id) else {
-                continue;
-            };
-            parts.push((
-                "batch_purge_relationship_if_current",
+        let rows = restore_rows(self, restore)?;
+        let mut pieces =
+            restore_piece_plan(&rows.iter().map(RestoreRow::weight).collect::<Vec<_>>());
+        if pieces.is_empty() {
+            pieces.push(0..0);
+        }
+        let mut records = Vec::new();
+        let mut invalidations = Vec::new();
+        let mut span: Option<std::ops::Range<u64>> = None;
+        for (index, piece) in pieces.iter().enumerate() {
+            // Each piece reserves its own LSNs and reads the clock for its own
+            // lease check. A block held across earlier pieces is overtaken by
+            // any concurrent write's higher LSN, and the ordering guard then
+            // drops every later piece as if the lease were stale.
+            let block = self.next_lsn_block(piece.len()).await?;
+            let now = Utc::now();
+            let mut parts = vec![(
+                "lease_fence_guard",
                 serde_json::json!({
-                    "rel_id": hex(&relationship.id.0),
-                    "from": hex(&relationship.from.0),
-                    "to": hex(&relationship.to.0),
-                    "kind_label": self.kind_label(relationship.kind)?,
-                    "owned_lsns": owned_lsns,
+                    "lease_key": serde_json::to_string(&lease.key)
+                        .map_err(|error| StorageError::Backend(error.to_string()))?,
+                    "token": lease.fencing_token.as_str(),
+                    "epoch": lease.epoch,
+                    "now_ms": now.timestamp_millis(),
                 }),
-            ));
-            push_record(next);
-            // The exact-owned purge may expose an interleaved concurrent
-            // assertion rather than remove the identity. Force an
-            // authoritative point fetch; a genuinely absent row triggers
-            // the cache bridge's fail-closed reseed path.
-            invalidations.push(Invalidation::RelationshipUpserted {
-                id: relationship.id,
-                from: relationship.from,
-                to: relationship.to,
-                kind: relationship.kind,
-                lsn: next,
-            });
-            next += 1;
-        }
-        for memory in &restore.created_memories {
-            let Some(owned_lsns) = restore.owned_memory_lsns.get(&memory.id) else {
-                continue;
-            };
-            parts.push((
-                "batch_purge_memory_if_current",
-                serde_json::json!({ "id": hex(&memory.id.0), "owned_lsns": owned_lsns }),
-            ));
-            parts.push((
-                "refresh_memory_attribute_index",
-                serde_json::json!({ "id": hex(&memory.id.0) }),
-            ));
-            push_record(next);
-            invalidations.push(Invalidation::MemoryUpserted {
-                id: memory.id,
-                lsn: next,
-            });
-            next += 1;
-        }
-        for memory in &restore.memories {
-            let Some(owned_lsns) = restore.owned_memory_lsns.get(&memory.id) else {
-                continue;
-            };
-            let label = self
-                .ontology
-                .memory_type_names
-                .get(memory.memory_type as usize)
-                .ok_or_else(|| {
-                    StorageError::Backend(format!("bad memory_type {}", memory.memory_type))
-                })?;
-            let mut params = self.memory_params(memory, next, label);
-            params["owned_lsns"] = serde_json::json!(owned_lsns);
-            params["preimage_lsn"] = serde_json::json!(memory.lsn.value);
-            parts.push(("batch_restore_memory_if_current", params));
-            parts.push((
-                "refresh_memory_attribute_index",
-                serde_json::json!({ "id": hex(&memory.id.0) }),
-            ));
-            push_record(next);
-            invalidations.push(Invalidation::MemoryUpserted {
-                id: memory.id,
-                lsn: next,
-            });
-            next += 1;
-        }
-        for relationship in &restore.relationships {
-            let Some(owned_lsns) = restore.owned_relationship_lsns.get(&relationship.id) else {
-                continue;
-            };
-            parts.push((
-                "batch_restore_relationship_if_current",
-                serde_json::json!({
-                    "rel_id": hex(&relationship.id.0),
-                    "owned_lsns": owned_lsns,
-                    "preimage_lsn": relationship.lsn.value,
-                    "from": hex(&relationship.from.0),
-                    "to": hex(&relationship.to.0),
-                    "kind_label": self.kind_label(relationship.kind)?,
-                    "props_json": FalkorStorage::props_json(relationship, next),
-                    "visibility": relationship.visibility as u8,
-                    "valid_from": relationship.valid_from.to_rfc3339(),
-                    "valid_until": relationship.valid_until.map(|time| time.to_rfc3339()),
-                    "invalidated_by": relationship.invalidated_by.map(|id| hex(&id.0)),
-                    "recorded_at": relationship.recorded_at.to_rfc3339(),
-                    "lsn": next,
-                }),
-            ));
-            push_record(next);
-            invalidations.push(Invalidation::RelationshipUpserted {
-                id: relationship.id,
-                from: relationship.from,
-                to: relationship.to,
-                kind: relationship.kind,
-                lsn: next,
-            });
-            next += 1;
-        }
-        // D84: the restore goes in as small commits, each fenced by the lease
-        // guard. One commit with every body was a single query that ran for
-        // tens of seconds on the owner's graph; every restore body is
-        // idempotent (it acts only on rows still owned), so a restore
-        // interrupted between commits is completed by its next attempt.
-        let (lease_guard, bodies) = parts.split_first().expect("lease guard is always first");
-        let empty: &[(&str, serde_json::Value)] = &[];
-        let chunks: Vec<&[(&str, serde_json::Value)]> = if bodies.is_empty() {
-            vec![empty]
-        } else {
-            bodies.chunks(CHUNKED_COMMIT_ROWS).collect()
-        };
-        for chunk in chunks {
-            let mut commit_parts = Vec::with_capacity(chunk.len() + 1);
-            commit_parts.push(lease_guard.clone());
-            commit_parts.extend(chunk.iter().cloned());
-            if !self.run_atomic_parts(&commit_parts).await? {
+            )];
+            for (offset, row) in rows[piece.clone()].iter().enumerate() {
+                let lsn = block.start + offset as u64;
+                parts.extend(row.parts(self, lsn)?);
+                records.push(CommitRecord {
+                    lsn,
+                    committed_at: now,
+                    node_id: None,
+                    edge_id: None,
+                });
+                invalidations.push(row.invalidation(lsn));
+            }
+            if !self.run_atomic_parts(&parts).await? {
                 return Err(StorageError::FencedWriteRejected {
                     lease_epoch: lease.epoch,
                 });
             }
+            self.pause_after_restore_piece(index + 1).await;
+            span = Some(match span {
+                None => block.clone(),
+                Some(seen) => seen.start..block.end,
+            });
         }
-        self.chaos_record_successor_restore(&block, lease).await?;
+        if let Some(span) = span {
+            self.chaos_record_successor_restore(&span, lease).await?;
+        }
         self.publish_batch(&invalidations).await;
         Ok(records)
     }
@@ -4818,6 +4895,39 @@ impl FalkorStorage {
     #[doc(hidden)]
     pub fn release_paused_lsn_for_testing(&self) {
         self.lsn_release.notify_one();
+    }
+
+    #[cfg(feature = "integration")]
+    async fn pause_after_restore_piece(&self, committed: usize) {
+        if self.pause_after_restore_piece.swap(0, Ordering::SeqCst) == committed {
+            self.restore_piece_paused.notify_one();
+            self.restore_piece_release.notified().await;
+        }
+    }
+
+    #[cfg(not(feature = "integration"))]
+    async fn pause_after_restore_piece(&self, _committed: usize) {}
+
+    /// Pause a rollback after its nth piece has committed.
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub fn pause_restore_after_piece_for_testing(&self, piece: usize) {
+        self.pause_after_restore_piece
+            .store(piece, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Wait until the armed rollback piece has committed.
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub async fn wait_for_paused_restore_piece_for_testing(&self) {
+        self.restore_piece_paused.notified().await;
+    }
+
+    /// Release a rollback paused between two pieces.
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub fn release_paused_restore_piece_for_testing(&self) {
+        self.restore_piece_release.notify_one();
     }
     /// Current graph-committed LSN, isolated from other integration graphs
     /// that intentionally share the Redis allocator.
@@ -5160,6 +5270,92 @@ mod compound_batch_tests {
         assert_eq!(
             (rows, max),
             (MAX_COMPOUND_BATCH_ROWS + 1, MAX_COMPOUND_BATCH_ROWS)
+        );
+    }
+}
+
+#[cfg(test)]
+mod restore_piece_tests {
+    use super::*;
+    use exocortex_kernel::{Provenance, RelationshipProperties, LSN};
+
+    fn relationship() -> Relationship {
+        Relationship {
+            id: RelationshipId([0; 16]),
+            kind: exocortex_kernel::kinds::SOLVES,
+            from: MemoryId([0; 16]),
+            to: MemoryId([1; 16]),
+            visibility: Visibility::Org,
+            provenance: Provenance::Asserted {
+                author: "rollback".into(),
+                producer_kind: None,
+            },
+            properties: RelationshipProperties {
+                strength: 0.8,
+                confidence: 0.8,
+                context: None,
+                evidence_count: 1,
+                success_rate: None,
+                validation_count: 0,
+                counter_evidence_count: 0,
+                last_validated: Utc::now(),
+            },
+            description: None,
+            bidirectional: false,
+            valid_from: Utc::now(),
+            valid_until: None,
+            recorded_at: Utc::now(),
+            invalidated_by: None,
+            lsn: LSN::new_local(0),
+        }
+    }
+
+    /// A rollback piece is cut by the body budget, not by its part count:
+    /// it fills to `CHUNKED_COMMIT_ROWS` weighted bodies and never splits
+    /// a row.
+    #[test]
+    fn rollback_pieces_fill_the_body_budget_without_splitting_a_row() {
+        assert!(restore_piece_plan(&[]).is_empty());
+        assert_eq!(
+            restore_piece_plan(&[1; 200]),
+            vec![0..64, 64..128, 128..192, 192..200]
+        );
+        assert_eq!(
+            restore_piece_plan(&[MEMORY_ROW_BODIES + 1; 40]),
+            vec![0..16, 16..32, 32..40]
+        );
+        assert_eq!(restore_piece_plan(&[1, 1, 60, 4, 2]), vec![0..3, 3..5]);
+        assert_eq!(restore_piece_plan(&[2; 32]), vec![0..32]);
+    }
+
+    /// What one rollback row costs against the budget: a relationship row
+    /// one body, a purged memory its purge and its index refresh.
+    #[test]
+    fn rollback_rows_weigh_what_their_store_bodies_cost() {
+        let owned = serde_json::Value::Null;
+        assert_eq!(
+            RestoreRow::PurgeRelationship {
+                relationship: Box::new(relationship()),
+                owned_lsns: owned.clone()
+            }
+            .weight(),
+            1
+        );
+        assert_eq!(
+            RestoreRow::RestoreRelationship {
+                relationship: Box::new(relationship()),
+                owned_lsns: owned.clone()
+            }
+            .weight(),
+            1
+        );
+        assert_eq!(
+            RestoreRow::PurgeMemory {
+                id: MemoryId([0; 16]),
+                owned_lsns: owned
+            }
+            .weight(),
+            2
         );
     }
 }
