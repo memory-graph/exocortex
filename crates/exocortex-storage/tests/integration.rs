@@ -3771,27 +3771,41 @@ itest!(
     }
 );
 
-itest!(connect_ensures_the_relationship_assertion_id_index_once, {
-    // D82: the batch relationship body looks its assertion up by id once per
-    // row; without an index that is a scan of every assertion in the graph
-    // for every row (measured over the real graph: a 100-body batch took
-    // 162 ms without the index and 135 ms with it). Connect creates the
-    // index, and a reconnect finds it in place instead of failing.
-    let graph = fresh_graph("assertion_index");
-    let expected = serde_json::json!(["_RelationshipAssertion", ["id"]]);
-    let first = connect_graph("assertion-index-a", graph.clone()).await;
+// The batch relationship body looks its assertion up by id once per row,
+// and every keyed commit looks its marker up by key: without an index each
+// is a scan of the whole label. Connect creates the index, and a reconnect
+// finds it in place instead of failing.
+async fn index_survives_reconnect(tag: &str, expected: serde_json::Value) {
+    let graph = fresh_graph(tag);
+    let first = connect_graph(&format!("{tag}-a"), graph.clone()).await;
     let listed = indexed_labels(&first).await;
     assert!(
         listed.contains(&expected),
-        "the assertion id index is missing after connect: {listed:?}"
+        "the index is missing after connect: {expected:?} in {listed:?}"
     );
-    let second = connect_graph("assertion-index-b", graph).await;
+    let second = connect_graph(&format!("{tag}-b"), graph).await;
     let listed = indexed_labels(&second).await;
     assert_eq!(
         listed.iter().filter(|row| *row == &expected).count(),
         1,
         "a reconnect must find the index, not add a second one: {listed:?}"
     );
+}
+
+itest!(connect_ensures_the_relationship_assertion_id_index_once, {
+    index_survives_reconnect(
+        "assertion_index",
+        serde_json::json!(["_RelationshipAssertion", ["id"]]),
+    )
+    .await;
+});
+
+itest!(connect_ensures_the_governed_import_key_index_once, {
+    index_survives_reconnect(
+        "governed_import_index",
+        serde_json::json!(["_GovernedImport", ["key"]]),
+    )
+    .await;
 });
 
 /// D79: attempts follow at once, for the tests that count them; a parked
@@ -4149,6 +4163,75 @@ itest!(repeated_reads_reuse_the_graphs_schema_cache, {
         "{ROWS} reads opened at least {smallest} store connections; a kept schema cache should serve them (D87)"
     );
 });
+
+// A keyed commit writes its marker before its row bodies. When a store
+// guard then stops every row (here the LSN order: a higher LSN committed
+// first), the call must not read as a replay: the rows were never written.
+itest!(
+    a_keyed_commit_a_store_guard_stops_does_not_read_as_applied,
+    {
+        let a = Arc::new(connect("keyed-guard-a").await);
+        let url = falkor_url().unwrap();
+        let b = FalkorStorage::connect(
+            FalkorConfig {
+                falkor_url: url.clone(),
+                redis_url: std::env::var("REDIS_URL")
+                    .unwrap_or_else(|_| url.replacen("falkor://", "redis://", 1)),
+                graph_name: a.graph_name_clone(),
+                org_id: "test-org".into(),
+                node_id: "keyed-guard-b".into(),
+            },
+            ontology(),
+        )
+        .await
+        .unwrap();
+        let kind = ontology().kind_id("RelatedTo").expect("pack kind");
+        let from = mem("keyed-guard-from", 3, Visibility::Org);
+        let to = mem("keyed-guard-to", 3, Visibility::Org);
+        b.upsert_batch(&[from.clone(), to.clone()], &[])
+            .await
+            .expect("seed endpoints");
+        let rows: Vec<Relationship> = (0..3)
+            .map(|index| numbered_rel(from.id, to.id, kind, index))
+            .collect();
+        let ids: Vec<RelationshipId> = rows.iter().map(|row| row.id).collect();
+        let key = "reasoning:guard-stopped";
+
+        a.pause_next_lsn_for_testing();
+        let stopped = {
+            let (a, rows) = (a.clone(), rows.clone());
+            tokio::spawn(async move { a.upsert_batch_once(key, &[], &rows).await })
+        };
+        a.wait_for_paused_lsn_for_testing().await;
+        let higher = mem("keyed-guard-higher", 3, Visibility::Org);
+        b.upsert_memory(&higher)
+            .await
+            .expect("a higher LSN commits");
+        a.release_paused_lsn_for_testing();
+
+        let refused = stopped.await.unwrap();
+        assert!(
+            matches!(
+                refused.as_ref().err(),
+                Some(StorageError::Backend(detail)) if detail.contains("refused by a store guard")
+            ),
+            "the stopped commit is reported, not read as a replay: {refused:?}"
+        );
+        assert!(
+            !a.operation_key_applied(key).await.unwrap(),
+            "the refused attempt does not leave an applied marker"
+        );
+        assert!(
+            a.get_relationships(&ids).await.unwrap().is_empty(),
+            "nothing was committed"
+        );
+        assert!(
+            a.upsert_batch_once(key, &[], &rows).await.unwrap(),
+            "the next attempt commits"
+        );
+        assert_eq!(a.get_relationships(&ids).await.unwrap().len(), 3);
+    }
+);
 
 // D84: the restore and purge bodies find the current edge between its own
 // endpoints. Unanchored, each body walked every relationship in the graph:

@@ -640,6 +640,7 @@ impl FalkorStorage {
         this.ensure_memory_type_id_index().await?;
         this.ensure_dreams_cycle_success_index().await?;
         this.ensure_relationship_assertion_id_index().await?;
+        this.ensure_governed_import_key_index().await?;
         Ok(this)
     }
 
@@ -1044,6 +1045,10 @@ impl FalkorStorage {
     async fn ensure_relationship_assertion_id_index(&self) -> Result<(), StorageError> {
         self.ensure_index("create_relationship_assertion_id_index")
             .await
+    }
+
+    async fn ensure_governed_import_key_index(&self) -> Result<(), StorageError> {
+        self.ensure_index("create_governed_import_key_index").await
     }
 
     async fn ensure_dreams_cycle_success_index(&self) -> Result<(), StorageError> {
@@ -2740,6 +2745,7 @@ impl Storage for FalkorStorage {
             self.publication_claim_seq
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
+        let applied_before = self.operation_key_applied(operation_key).await?;
         let committed = self
             .upsert_batch_inner(
                 ms,
@@ -2752,6 +2758,27 @@ impl Storage for FalkorStorage {
             )
             .await?
             .is_some();
+        if !committed && !applied_before {
+            // No row body ran although nothing had applied this key before
+            // the query: a store guard (the LSN order, an endpoint) stopped
+            // the batch after its marker was written. Reading that as a
+            // replay would settle the caller's pass over rows never written.
+            let released = self
+                .run_template(
+                    "governed_import_release_uncommitted",
+                    &serde_json::json!({
+                        "operation_key": operation_key,
+                        "claim_token": claim_token,
+                    }),
+                    false,
+                )
+                .await?;
+            if !released.is_empty() {
+                return Err(StorageError::Backend(format!(
+                    "idempotent batch {operation_key} was refused by a store guard; nothing committed"
+                )));
+            }
+        }
         let pending_rows = self
             .run_template(
                 "idempotent_batch_publication_claim",

@@ -774,6 +774,24 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // A keyed commit whose row bodies a store guard stopped has still
+    // written its marker (the guard body runs first). The attempt that
+    // wrote it gives it back, so the next attempt can commit.
+    reg!(Template {
+        id: "governed_import_release_uncommitted",
+        read_only: false,
+        required_params: &["operation_key", "claim_token"],
+        cypher: r#"
+            MATCH (i:_GovernedImport {key: $operation_key})
+            WHERE i.applied = true AND i.publication_pending = true
+              AND i.publication_claim_token = $claim_token
+            SET i.applied = false, i.publication_pending = false
+            REMOVE i.publication_json, i.publication_claim_token,
+                   i.publication_claim_until_ms
+            RETURN i.key
+        "#,
+    });
+
     reg!(Template {
         id: "idempotent_batch_publication_release",
         read_only: false,
@@ -1200,6 +1218,16 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         read_only: false,
         required_params: &[],
         cypher: "CREATE INDEX FOR (h:_RelationshipAssertion) ON (h.id)",
+    });
+
+    // Every keyed commit looks its marker up by key four times (guard,
+    // claim, renew, complete), and the reasoning write-back adds one marker
+    // per chunk: without this index each of those is a scan of every marker.
+    reg!(Template {
+        id: "create_governed_import_key_index",
+        read_only: false,
+        required_params: &[],
+        cypher: "CREATE INDEX FOR (i:_GovernedImport) ON (i.key)",
     });
 
     reg!(Template {
