@@ -231,6 +231,43 @@ impl CycleJournal {
         }
     }
 
+    /// The journal entries one commit's rows need: their preimages and the
+    /// rows they create, inverse companions included. A fragment carries
+    /// only these, so a step's fragments together cost what its rows cost.
+    fn restore_for(
+        &self,
+        ontology: &Ontology,
+        memories: &[Memory],
+        relationships: &[Relationship],
+    ) -> FencedRestore {
+        let mut restore = FencedRestore::default();
+        for memory in memories {
+            if let Some(preimage) = self.memories.get(&memory.id) {
+                restore.memories.push(preimage.clone());
+            }
+            if let Some(created) = self.created_memories.get(&memory.id) {
+                restore.created_memories.push(created.clone());
+            }
+        }
+        let mut rows = relationships.to_vec();
+        for relationship in relationships {
+            if let Some(inverse) = exocortex_kernel::materialize_inverse(ontology, relationship) {
+                if !rows.iter().any(|row| row.id == inverse.id) {
+                    rows.push(inverse);
+                }
+            }
+        }
+        for relationship in &rows {
+            if let Some(preimage) = self.relationships.get(&relationship.id) {
+                restore.relationships.push(preimage.clone());
+            }
+            if let Some(created) = self.created_relationships.get(&relationship.id) {
+                restore.created_relationships.push(created.clone());
+            }
+        }
+        restore
+    }
+
     fn is_empty(&self) -> bool {
         self.owned_memory_lsns.is_empty() && self.owned_relationship_lsns.is_empty()
     }
@@ -1815,12 +1852,10 @@ impl<S: Storage + 'static> DreamsEngine<S> {
         res.pruned.sort_by_key(|(id, _)| *id);
     }
 
-    /// D84: commit one step's rows as small journaled commits, each under the
-    /// same lease and each carrying its own journal fragment. One commit with
-    /// every row was a single compound query that ran past the store client's
-    /// response ceiling once a step reached a few hundred rows. The journal
-    /// records each commit as it lands, so a failure between two commits still
-    /// rolls back everything the step wrote.
+    /// Commit one step's rows as small journaled commits, each under the
+    /// same lease and carrying a journal fragment for its own rows only. The
+    /// journal records each commit as it lands, so a failure between two
+    /// commits still rolls back everything the step wrote.
     async fn commit_journaled(
         &self,
         journal: &mut CycleJournal,
@@ -1836,7 +1871,7 @@ impl<S: Storage + 'static> DreamsEngine<S> {
                 .upsert_batch_fenced_journaled(
                     chunk_memories,
                     chunk_relationships,
-                    &journal.restore(),
+                    &journal.restore_for(&self.ontology, chunk_memories, chunk_relationships),
                     journal.cycle_id.as_str(),
                     lease,
                 )
@@ -2745,6 +2780,50 @@ mod journaled_chunk_tests {
             sizes,
             vec![32, 8],
             "each row and its companion share the budget"
+        );
+    }
+
+    /// A commit's journal fragment carries its own rows: their preimages,
+    /// the rows they create, and the companions the store writes for them.
+    #[test]
+    fn a_commits_journal_fragment_carries_only_its_own_rows() {
+        let ontology = dreams_ontology();
+        let kind = ontology.kind_id("Solves").unwrap();
+        let (first, second, third) = (MemoryId([1; 16]), MemoryId([2; 16]), MemoryId([3; 16]));
+        let kept = solves(first, second, kind);
+        let kept_companion = exocortex_kernel::materialize_inverse(&ontology, &kept).unwrap();
+        let fresh = solves(second, third, kind);
+        let mut current = std::collections::HashMap::new();
+        current.insert(kept.id, kept.clone());
+        current.insert(kept_companion.id, kept_companion.clone());
+        let mut journal = CycleJournal::new("fragment");
+        journal.prepare_relationship_writes(std::slice::from_ref(&kept), &current, &ontology);
+        journal.prepare_relationship_writes(std::slice::from_ref(&fresh), &current, &ontology);
+
+        let fragment = journal.restore_for(&ontology, &[], std::slice::from_ref(&fresh));
+        assert!(
+            fragment.relationships.is_empty(),
+            "the other piece's preimages stay out"
+        );
+        assert_eq!(
+            fragment.created_relationships.len(),
+            2,
+            "the new row and its companion"
+        );
+        assert!(
+            fragment.owned_relationship_lsns.is_empty(),
+            "the commit adds its own LSNs"
+        );
+
+        let fragment = journal.restore_for(&ontology, &[], std::slice::from_ref(&kept));
+        assert_eq!(
+            fragment.relationships.len(),
+            2,
+            "the row's preimage and its companion's"
+        );
+        assert!(
+            fragment.created_relationships.is_empty(),
+            "the other piece's new rows stay out"
         );
     }
 

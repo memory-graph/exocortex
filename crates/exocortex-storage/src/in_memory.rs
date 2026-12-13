@@ -70,6 +70,7 @@ struct InMemoryInner {
     fail_idempotent_batch_at: AtomicU64,
     fail_journaled_batch_at: AtomicU64,
     refuse_ingest_commits_over_rows: AtomicU64,
+    journaled_restore_rows: Mutex<Vec<usize>>,
     journaled_batch_rows: Mutex<Vec<u64>>,
     audited_batch_rows: Mutex<Vec<u64>>,
     backlog_reads: AtomicU64,
@@ -220,6 +221,7 @@ impl InMemoryStorage {
                 fail_idempotent_batch_at: AtomicU64::new(0),
                 fail_journaled_batch_at: AtomicU64::new(0),
                 refuse_ingest_commits_over_rows: AtomicU64::new(0),
+                journaled_restore_rows: Default::default(),
                 journaled_batch_rows: Default::default(),
                 audited_batch_rows: Default::default(),
                 backlog_reads: AtomicU64::new(0),
@@ -287,6 +289,13 @@ impl InMemoryStorage {
         self.inner
             .fail_journaled_batch_at
             .store(call, Ordering::SeqCst);
+    }
+
+    /// Take how many journal entries each journaled commit was given, in
+    /// commit order (D84).
+    #[doc(hidden)]
+    pub fn take_journaled_restore_rows(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.inner.journaled_restore_rows.lock().unwrap())
     }
 
     /// Refuse every ingest commit of more than `rows` rows the way the
@@ -2242,6 +2251,12 @@ impl Storage for InMemoryStorage {
             .lock()
             .unwrap()
             .push((ms.len() + rs.len()) as u64);
+        self.inner.journaled_restore_rows.lock().unwrap().push(
+            prepared_restore.memories.len()
+                + prepared_restore.relationships.len()
+                + prepared_restore.created_memories.len()
+                + prepared_restore.created_relationships.len(),
+        );
         let (mut committed, invalidations) = {
             let _gate = self.inner.mutation_gate.lock().unwrap();
             self.check_lease_current(lease)?;

@@ -1504,6 +1504,12 @@ async fn large_steps_commit_in_bounded_journaled_chunks() {
         &[64u64, 64, 64, 8][..],
         "the strengthened rows go in commits at the body budget, in order"
     );
+    let fragments = storage.take_journaled_restore_rows();
+    assert_eq!(
+        &fragments[fragments.len() - 4..],
+        &[64, 64, 64, 8],
+        "each piece's journal fragment carries its own rows, not the cycle so far"
+    );
     let strengthened_rows: u64 = tail.iter().sum();
     assert_eq!(
         strengthened_rows, EDGES as u64,

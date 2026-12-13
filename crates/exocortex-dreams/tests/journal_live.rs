@@ -11,7 +11,7 @@ use exocortex_kernel::{
     Embedding, EmbeddingModel, Memory, MemoryContext, MemoryId, Ontology, Provenance, RelKindId,
     Relationship, RelationshipId, RelationshipProperties, Visibility, LSN,
 };
-use exocortex_storage::{FalkorConfig, FalkorStorage, RegionKey, Storage};
+use exocortex_storage::{CypherQuery, FalkorConfig, FalkorStorage, LeaseKey, RegionKey, Storage};
 use std::sync::Arc;
 
 fn memory(index: usize, vector: Vec<f32>) -> Memory {
@@ -183,5 +183,116 @@ async fn rollback_closes_the_companion_a_cycle_reopened_for_another_packs_edge()
     assert!(
         reopened.is_none_or(|row| row.valid_until.is_some()),
         "the companion the cycle re-opened is closed again: {reopened:?}"
+    );
+    assert_eq!(
+        journal_fragments(&storage, &lease_key()).await,
+        0,
+        "a completed journal leaves no fragments behind"
+    );
+}
+
+fn lease_key() -> LeaseKey {
+    LeaseKey::Dreams {
+        org: "o".into(),
+        region: "p:3".into(),
+    }
+}
+
+async fn journal_fragments(storage: &FalkorStorage, key: &LeaseKey) -> i64 {
+    let rows = storage
+        .query_cypher(&CypherQuery {
+            template_id: "integration_cycle_journal_fragments",
+            params: serde_json::json!({ "lease_key": serde_json::to_string(key).unwrap() }),
+            read_only: true,
+            deadline: chrono::Utc::now() + chrono::Duration::seconds(5),
+        })
+        .await
+        .expect("count the journal's fragments");
+    rows.rows[0][0]
+        .as_i64()
+        .expect("a count comes back as an integer")
+}
+
+/// A cycle whose steps commit in pieces settles and drops every fragment it
+/// wrote; fragments used to stay for the life of the graph, each one a copy
+/// of the cycle's whole preimage (D84, R15-2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_cycle_leaves_no_journal_fragments() {
+    let Ok(url) = std::env::var("FALKOR_URL") else {
+        eprintln!("SKIP journal_live: FALKOR_URL is absent; live Falkor suite unexecuted");
+        return;
+    };
+    let onto = Arc::new(
+        Ontology::from_packs(vec![
+            exocortex_pack_dev_v1::pack_def(),
+            exocortex_pack_study_v1::pack_def(),
+        ])
+        .unwrap(),
+    );
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let storage = Arc::new(
+        FalkorStorage::connect(
+            FalkorConfig {
+                falkor_url: url.clone(),
+                redis_url: url.replacen("falkor://", "redis://", 1),
+                graph_name: format!("exocortex_test_dreams_settle_{nanos}"),
+                org_id: "o".into(),
+                node_id: "dreams-settle".into(),
+            },
+            onto.clone(),
+        )
+        .await
+        .expect("connect"),
+    );
+    const MEMBERS: usize = 40;
+    const EDGES: usize = 200;
+    let kind = onto.kind_id("RelatedTo").unwrap();
+    let members: Vec<Memory> = (0..MEMBERS)
+        .map(|index| memory(index, unit(index)))
+        .collect();
+    let mut edges = Vec::with_capacity(EDGES);
+    'pairs: for from in &members {
+        for to in &members {
+            if from.id != to.id {
+                edges.push(relationship(from.id, to.id, kind));
+                if edges.len() == EDGES {
+                    break 'pairs;
+                }
+            }
+        }
+    }
+    for chunk in members.chunks(25) {
+        storage.upsert_batch(chunk, &[]).await.unwrap();
+    }
+    for chunk in edges.chunks(64) {
+        storage.upsert_batch(&[], chunk).await.unwrap();
+    }
+    let engine = DreamsEngine::new(
+        storage.clone(),
+        DreamsTrigger::default(),
+        0.01,
+        0.05,
+        false,
+        "pack-settle".into(),
+    )
+    .with_ontology(onto);
+    let region = RegionKey {
+        org: "o".into(),
+        project: "p".into(),
+        memory_type: 3,
+    };
+
+    let result = engine.try_consolidate(&region).await.expect("cycle");
+    assert!(
+        result.strengthened.len() >= EDGES,
+        "a step large enough to commit in pieces ran"
+    );
+    assert_eq!(
+        journal_fragments(&storage, &lease_key()).await,
+        0,
+        "the settled cycle leaves no fragments behind"
     );
 }

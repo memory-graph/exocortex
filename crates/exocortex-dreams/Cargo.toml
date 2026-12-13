@@ -32,7 +32,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-integration = []
+# The live journal suite reads the store through the adapter's integration templates.
+integration = ["exocortex-storage/integration"]
 testing = ["exocortex-storage/testing"]
 
 [dev-dependencies]

@@ -267,6 +267,13 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
                 lease_key: $lease_key, cycle_id: $cycle_id, state: 'Active'
             })
             SET journal.state = 'Completed', journal.completed_by_epoch = $epoch
+            WITH journal
+            OPTIONAL MATCH (fragment:_CycleJournalFragment {
+                lease_key: $lease_key, cycle_id: $cycle_id
+            })
+            WITH journal, fragment
+            FOREACH (_ IN CASE WHEN fragment IS NOT NULL THEN [1] ELSE [] END |
+                DELETE fragment)
             RETURN journal.cycle_id
         "#,
     });
@@ -377,6 +384,13 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
                               settled.cycle_id = $cycle_id,
                               settled.lease_epoch = $epoch,
                               settled.effect_digest = $effect_digest)
+            WITH lease
+            OPTIONAL MATCH (fragment:_CycleJournalFragment {
+                lease_key: $lease_key, cycle_id: $cycle_id
+            })
+            WITH lease, fragment
+            FOREACH (_ IN CASE WHEN fragment IS NOT NULL THEN [1] ELSE [] END |
+                DELETE fragment)
             RETURN $cycle_id
         "#,
     });
@@ -2278,6 +2292,17 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND closed.lsn >= $lsn_end
             RETURN old_memories, old_relationships, old_journals,
                    count(closed) AS successor_closed_memories
+        "#,
+    });
+
+    #[cfg(feature = "integration")]
+    reg!(Template {
+        id: "integration_cycle_journal_fragments",
+        read_only: true,
+        required_params: &["lease_key"],
+        cypher: r#"
+            MATCH (fragment:_CycleJournalFragment {lease_key: $lease_key})
+            RETURN count(fragment)
         "#,
     });
 
