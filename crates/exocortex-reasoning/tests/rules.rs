@@ -6,6 +6,37 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// D90: a wall-clock bound in this suite scales with
+/// `EXOCORTEX_TIMING_MULTIPLIER` (the bench gate's `SLO_MULTIPLIER`
+/// precedent), so a loaded machine can run the suite without hiding a
+/// regression; a failure reports the load it ran under.
+fn scaled(bound: std::time::Duration) -> std::time::Duration {
+    bound.mul_f64(timing_multiplier())
+}
+
+fn timing_multiplier() -> f64 {
+    std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|multiplier| *multiplier > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// D90: the machine's load averages, for a failure message.
+fn load_averages() -> String {
+    std::process::Command::new("uptime")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            text.split("load average")
+                .nth(1)
+                .map(|tail| tail.trim_start_matches(['s', ':']).trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
 use exocortex_kernel::{
     EntityId, Memory, MemoryContext, MemoryId, Provenance, Relationship, RelationshipId,
     Visibility, LSN,
@@ -1167,9 +1198,10 @@ async fn live_large_derived_set_commits_with_every_chunk_under_the_bound() {
         PAIRS.div_ceil(exocortex_storage::CHUNKED_COMMIT_ROWS)
     );
     assert!(
-        report.slowest_commit < std::time::Duration::from_millis(200),
-        "the slowest commit took {:?}; a write-back commit has regressed past the bound (D82)",
-        report.slowest_commit
+        report.slowest_commit < scaled(std::time::Duration::from_millis(200)),
+        "the slowest commit took {:?}; a write-back commit has regressed past the bound (D82); load averages {}",
+        report.slowest_commit,
+        load_averages()
     );
     eprintln!(
         "live write-back: {} rows in {} commits, slowest commit {:?}",

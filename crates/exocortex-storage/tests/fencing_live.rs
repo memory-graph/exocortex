@@ -17,6 +17,44 @@ use exocortex_storage::{
 };
 use std::sync::Arc;
 
+/// D90: how long a rollback test waits for its first piece to pause. It
+/// scales like every other wall-clock bound, but stays inside the lease
+/// the shortest test holds (twenty seconds).
+fn pause_wait() -> std::time::Duration {
+    scaled(std::time::Duration::from_secs(10)).min(std::time::Duration::from_secs(15))
+}
+
+/// D90: a wall-clock bound in this suite scales with
+/// `EXOCORTEX_TIMING_MULTIPLIER` (the bench gate's `SLO_MULTIPLIER`
+/// precedent), so a loaded machine can run the suite without hiding a
+/// regression; a failure reports the load it ran under.
+fn scaled(bound: std::time::Duration) -> std::time::Duration {
+    bound.mul_f64(timing_multiplier())
+}
+
+fn timing_multiplier() -> f64 {
+    std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|multiplier| *multiplier > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// D90: the machine's load averages, for a failure message.
+fn load_averages() -> String {
+    std::process::Command::new("uptime")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            text.split("load average")
+                .nth(1)
+                .map(|tail| tail.trim_start_matches(['s', ':']).trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
 fn falkor_url() -> Option<String> {
     std::env::var("FALKOR_URL").ok().filter(|u| !u.is_empty())
 }
@@ -731,12 +769,16 @@ async fn a_write_between_rollback_pieces_does_not_reject_the_restore() {
         strengthened_graph("rollback_pieces", std::time::Duration::from_secs(60)).await;
     s.pause_restore_after_piece_for_testing(1);
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        s.wait_for_paused_restore_piece_for_testing(),
-    )
-    .await
-    .expect("the rollback pauses between pieces, so it runs more than one");
+    let pause_bound = pause_wait();
+    tokio::time::timeout(pause_bound, s.wait_for_paused_restore_piece_for_testing())
+        .await
+        .unwrap_or_else(|elapsed| {
+            panic!(
+                "the rollback pauses between pieces, so it runs more than one: {elapsed:?} \
+                 against a bound of {pause_bound:?}; load averages {}",
+                load_averages()
+            )
+        });
     s.upsert_batch(&[mem(251)], &[])
         .await
         .expect("a concurrent write commits a higher LSN");
@@ -766,12 +808,16 @@ async fn a_rollback_piece_after_lease_expiry_is_rejected() {
         strengthened_graph("rollback_lease_clock", std::time::Duration::from_secs(20)).await;
     s.pause_restore_after_piece_for_testing(1);
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        s.wait_for_paused_restore_piece_for_testing(),
-    )
-    .await
-    .expect("the rollback pauses between pieces, so it runs more than one");
+    let pause_bound = pause_wait();
+    tokio::time::timeout(pause_bound, s.wait_for_paused_restore_piece_for_testing())
+        .await
+        .unwrap_or_else(|elapsed| {
+            panic!(
+                "the rollback pauses between pieces, so it runs more than one: {elapsed:?} \
+                 against a bound of {pause_bound:?}; load averages {}",
+                load_averages()
+            )
+        });
     let left = (lease.expires_at - Utc::now())
         .to_std()
         .expect("the lease is still live after one piece");
@@ -830,12 +876,16 @@ async fn rollback_pieces_weigh_memory_rows_at_the_body_budget() {
 
     s.pause_restore_after_piece_for_testing(1);
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        s.wait_for_paused_restore_piece_for_testing(),
-    )
-    .await
-    .expect("the rollback pauses between pieces, so it runs more than one");
+    let pause_bound = pause_wait();
+    tokio::time::timeout(pause_bound, s.wait_for_paused_restore_piece_for_testing())
+        .await
+        .unwrap_or_else(|elapsed| {
+            panic!(
+                "the rollback pauses between pieces, so it runs more than one: {elapsed:?} \
+                 against a bound of {pause_bound:?}; load averages {}",
+                load_averages()
+            )
+        });
     for (index, memory) in preimages.iter().enumerate() {
         let stored = s.get_memory(&memory.id).await.unwrap().unwrap();
         assert_eq!(

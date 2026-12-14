@@ -26,6 +26,37 @@ use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+/// D90: a wall-clock bound in this suite scales with
+/// `EXOCORTEX_TIMING_MULTIPLIER` (the bench gate's `SLO_MULTIPLIER`
+/// precedent), so a loaded machine can run the suite without hiding a
+/// regression; a failure reports the load it ran under.
+fn scaled(bound: StdDuration) -> StdDuration {
+    bound.mul_f64(timing_multiplier())
+}
+
+fn timing_multiplier() -> f64 {
+    std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|multiplier| *multiplier > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// D90: the machine's load averages, for a failure message.
+fn load_averages() -> String {
+    std::process::Command::new("uptime")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            text.split("load average")
+                .nth(1)
+                .map(|tail| tail.trim_start_matches(['s', ':']).trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
 fn ontology() -> Arc<exocortex_kernel::Ontology> {
     Arc::new(exocortex_kernel::Ontology::from_packs(vec![pack_def()]).unwrap())
 }
@@ -3802,9 +3833,10 @@ itest!(count_state_stays_sublinear_under_thousands_of_assertions, {
     assert_eq!(snapshot.memory_count, MEMORIES as u64);
     assert_eq!(snapshot.relationship_count, (RELS - CLOSED_LATEST) as u64);
     assert!(
-        elapsed < StdDuration::from_millis(400),
-        "get_state_at took {elapsed:?} — the count queries have regressed past the \
-         falkordb client's 500ms response timeout (D56)"
+        elapsed < scaled(StdDuration::from_millis(400)),
+        "get_state_at took {elapsed:?}; the count queries have regressed past the \
+         falkordb client's 500ms response timeout (D56); load averages {}",
+        load_averages()
     );
 });
 
@@ -3994,8 +4026,10 @@ itest!(
         }
         assert_eq!(commits, ROWS.div_ceil(CHUNKED_COMMIT_ROWS));
         assert!(
-            slowest < StdDuration::from_millis(200),
-            "the slowest commit took {slowest:?}; a chunked commit has regressed past the bound (D82)"
+            slowest < scaled(StdDuration::from_millis(200)),
+            "the slowest commit took {slowest:?}; a chunked commit has regressed past the bound (D82); \
+             load averages {}",
+            load_averages()
         );
         eprintln!("chunked commits: {commits}, slowest {slowest:?}");
         let ids: Vec<RelationshipId> = rows.iter().map(|row| row.id).collect();
@@ -4212,7 +4246,7 @@ itest!(reindex_sized_memory_pieces_stay_under_the_client_ceiling, {
     const ROWS: usize = 1_500;
     const EDGES: usize = 12_000;
     const PIECE: usize = MEMORY_ROWS_PER_COMMIT;
-    const BOUND: StdDuration = StdDuration::from_millis(200);
+    let bound = scaled(StdDuration::from_millis(200));
     let s = connect_graph("chunked-reindex", fresh_graph("chunked_reindex")).await;
     let rows: Vec<Memory> = (0..ROWS)
         .map(|index| embedded_mem(&format!("reindex-{index}")))
@@ -4260,8 +4294,10 @@ itest!(reindex_sized_memory_pieces_stay_under_the_client_ceiling, {
     }
     assert_eq!(pieces, ROWS.div_ceil(PIECE));
     assert!(
-            slowest < BOUND,
-            "the slowest piece took {slowest:?}; a reindex-sized memory commit has regressed past the bound (D83)"
+            slowest < bound,
+            "the slowest piece took {slowest:?}; a reindex-sized memory commit has regressed past the bound (D83); \
+             load averages {}",
+            load_averages()
         );
     eprintln!("reindex-sized memory pieces: {pieces}, slowest {slowest:?}");
     let last = (pieces - 1) as f32 + 0.25;
@@ -4534,8 +4570,10 @@ itest!(anchored_restore_bodies_stay_inside_the_client_ceiling, {
     let took = started.elapsed();
     eprintln!("{RESTORED} anchored restore bodies took {took:?}");
     assert!(
-        took < StdDuration::from_millis(200),
-        "{RESTORED} restore bodies took {took:?}; an unanchored body walked the whole graph"
+        took < scaled(StdDuration::from_millis(200)),
+        "{RESTORED} restore bodies took {took:?}; an unanchored body walked the whole graph; \
+         load averages {}",
+        load_averages()
     );
     let ids: Vec<RelationshipId> = edges[..RESTORED].iter().map(|edge| edge.id).collect();
     let restored = s.get_relationships(&ids).await.expect("read back");
