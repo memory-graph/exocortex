@@ -1,0 +1,308 @@
+# Round 16 — review of the day's commits behind 0.5.8 (2026-12-14)
+
+Scope: `f1c4a74..a8d3876` on `main` — D85 (`fe133df`), D91 (`cedc3d5`),
+D88 (`7179978`), REL12 (`cd5e7cc`, `a8d3876`), D90 (`39fed57`) and the two
+plan commits between them: 13 files, +1,438 lines, 208 of them comments
+(0.08). 0.5.8 itself (`f1c4a74`) was reviewed in round 15 and is not in
+scope.
+
+Method: the deep-pr-review-lean pass in branch mode, chat-only, over the
+working tree as it stood after each fix. Ground truth was computed once
+(`diff.patch`, the hand-authored file list, the criteria transcribed from
+the five plan rows, the rows' own disclosures, and what the root had
+already validated); the tier-named agents are not installed in this
+runtime, so every lens ran on the session model at its highest reasoning
+setting (a disclosed cost). Lenses were read-only agents: Correctness
+(with Performance and Architecture folded in), Tests, Security, Product
+and Cleanup. Verification was by source and by execution in the Linux
+build container: a **mutation pass** reverted one behaviour at a time on
+the closing tree and ran the fix's named tests. The host sat at load 23
+to 38 all afternoon (other sessions), so wall-clock bounds were read with
+that in mind and no timing claim rests on a single run.
+
+**Verdict: changes-requested, then approved with the fixes below.** 8
+Blocking findings and 20 Advisory ones. Four are regressions D88's first
+cut introduced; two are verify-clauses that could not fail without their
+fix; one is a defect the round found in the matrix script through CI and
+one in the live log. Every fix carries the test that fails without it;
+ten mutations are red on the closing tree (the pass below).
+
+## Blocking findings
+
+- **R16-1 — the typed relationship stream left out a relationship type
+  first written while a walk ran.** `TypedRelationshipStream::load` built
+  its cursors once, from the type list read at the first load
+  (`crates/exocortex-storage/src/falkor.rs`, reviewed head `7179978`), and
+  only ever iterated those. An `--export-org` or a 60 s reconcile in
+  flight while an ingest committed the org's first edge of some kind
+  ended without those rows and without an error, where the untyped page
+  met them on its next page. Fixed: `open_new_types` runs at every load
+  and once more before the walk ends; a new row's LSN is above every row
+  written before it, so its cursor joins behind the others and the order
+  holds. Test:
+  `relationship_stream_meets_a_type_first_written_during_the_walk`.
+
+- **R16-2 — a page or decode error no longer ended the stream.** The
+  failing cursor was marked done and its error queued while the other
+  types' rows kept coming, and rows decoded earlier in the failing page
+  were dropped on the way; the untyped stream ended at its error. Every
+  consumer stops at the first `Err`, so no caller saw a wrong result, but
+  the contract had changed unannounced. Fixed: an error clears every
+  page, is served next, and ends the stream. Test: the cursor-page test
+  now asserts `None` after the error.
+
+- **R16-3 — the page template took a call without a type name and
+  answered with nothing.** `stream_relationships_page` listed
+  `required_params: &["after_lsn", "limit"]` while its text carried
+  `__REL_TYPE__`; a call without `rel_type` passed `validate`, matched a
+  type literally named `__REL_TYPE__`, and returned no rows, which the
+  stream read as a drained type. Fixed: `rel_type` is required on that
+  template (the index template declares no parameter, because R-S2 wants
+  a `$` in any parameterized template, and its one caller is private and
+  always passes the name). Test: the typed-stream test asserts the call is
+  refused.
+
+- **R16-4 — nothing failed if connect-time indexing were deleted.** The
+  only reader of the store's index list ran after a walk, whose own load
+  had created the indexes. Fixed: the connect test
+  `connect_ensures_each_relationship_types_lsn_index_once` writes a
+  relationship, connects a second storage over the same graph and finds
+  both types' indexes before any walk, then connects a third and finds it
+  created nothing (the round also made that true: a restart now reads the
+  store's index list instead of sending one `CREATE INDEX` per type).
+
+- **R16-5 — a hydration paid two count scans for its frontier.**
+  `graph_reseed_envelope` called `get_state_at` for `backend_lsn` alone,
+  running `count_state_at` and `count_state_at_rels` (22 to 26 ms on a
+  quiet store) at every SSE hydration. Not in the diff: the owner's 0.5.8
+  node logged it, five of seventeen hydration failures in one hour at
+  host load 38, the rest on `stream_relationships` (D88's, unreleased).
+  Fixed: `Storage::backend_lsn_frontier`, a default over the snapshot that
+  the Falkor adapter answers with one GET and the in-memory double with
+  its counter. Test (server):
+  `a_hydration_takes_its_frontier_without_the_state_counts`, on a new
+  snapshot-read counter in the double.
+
+- **R16-6 — the matrix's spawn canary could not run off macOS.** REL6's
+  canary asked `mktemp -t exocortex_spawn_canary` for a template with no
+  X's; GNU and busybox refuse it. The matrix takes that branch only on
+  macOS, so nothing saw it until REL12's fixture forced the canary on
+  CI's ubuntu runner and the fixtures shard went red on `39fed57`. Fixed
+  in `a8d3876` before the lenses ran (recorded here because the round
+  owns the record): a template with X's, checked on busybox, GNU and
+  BSD.
+
+- **R16-7 — D88's cursor verify-clause could not fail for lazy
+  validation, and the fix removed its non-positive case.** The corrupt
+  row was the only row of its type's page and sorted first by its LSN, so
+  the error came first whether or not the page was validated before any
+  row was served; the round's own fix for that (a corrupt row behind a
+  valid one) used a positive LSN, leaving no test that fails if
+  `r.lsn <= 0` is dropped from the page predicate. Fixed: the same-page
+  case keeps two rows of one type sharing an LSN (whichever sorts first,
+  the other does not advance the cursor), and
+  `a_non_positive_relationship_lsn_stops_the_relationship_stream` restores
+  the `-1` case.
+
+- **R16-8 — laziness was unprovable under typed pages.** After pulling
+  one row the old assertion counted one page per type, which an eager
+  stream that drained every type would also satisfy (each type held one
+  row, so its single page was already terminal). Fixed: two types of 502
+  rows each; one row costs the first page of each type and nothing else,
+  a thousand rows still cost two pages, and the last two rows cost the
+  two terminal pages.
+
+## Advisory findings
+
+- **R16-9** — each phase's reported time included its canary (about one
+  `rustc` build and a one-second poll per phase). The clock now starts
+  after the canary.
+- **R16-10** — three comments claimed more than the code did: the region
+  templates "already sorted on the id" (they sorted on endpoints and type;
+  the adapter restores that order), type names came from "the ontology's
+  display names" (they come from the store's type list), and the sweep's
+  doc comment carried a literal newline escape. All three corrected; two
+  restating comments and one dated incident narrative removed.
+- **R16-11** — the multiplier's parse was copied four times and two
+  copies lacked the "not positive means one" rule, so `0` made an opt-in
+  test fail on a healthy store. The storage suites share one module
+  (`tests/common/wall_clock.rs`) with a unit test of its pure parse beside
+  it (unset, unparsable, zero, negative, infinite and NaN all mean one;
+  it sets no environment variable, so no bound being measured in the same
+  binary can see it), the reasoning suite tests its own copy the same
+  way, and the Dreams suite calls the same parse. The copies across
+  crates are forced by the crate layout.
+- **R16-12** — the two opt-in measurements changed the store's slowlog
+  settings and never restored them, and the sweep read 2,000 of a
+  128-entry default log: a slow query early in a 50,000-edge cycle was
+  evicted before it was read. Both now capture the settings, set room for
+  a whole run (4,096 entries), read all of it, assert it was not
+  truncated, and put the settings back before the verdict and on panic.
+- **R16-13** — the sweep was named for a claim it did not assert (that no
+  query grows with the working set). It asserts a ceiling at every size
+  and is named so:
+  `a_cycles_slowest_query_stays_under_the_client_ceiling_at_every_working_set_size`.
+- **R16-14** — D88's closing evidence omitted that the opt-in page-cost
+  bound went red once, at 89.9 ms against 20 ms under host load, and the
+  failure message blamed the page. The record says so now and the message
+  names the bound, the multiplier and the load.
+- **R16-15** — D90's "every wall-clock bound" was broader than its code:
+  three waits did not scale (a 100 ms publication wait, the cancelled-read
+  pool's 20 s deadline, the reasoning suite's restart wait), and the
+  waits that did scale failed with a bare `Elapsed`. All three scale now
+  and every scaled wait names the load when it fails.
+- **R16-16** — REL12's fixture was narrower than its criteria: its
+  test-phase check was satisfied by the integration-gated compile sweep,
+  it never asserted the summary's exit code, and it inherited the
+  caller's `POSTGRES_URL`, `GITHUB_TOKEN`, `LINEAR_API_KEY` and runtime
+  path. It pins both workspace test phases and `(exit 1)`, clears those
+  variables, and derives its expected count from the run.
+- **R16-17** — four live legs (Postgres CDC, the GitHub and Linear
+  adapters, the standalone attach suite) ran outside the matrix's phase
+  list: no canary, and a stop blamed on the phase before. Each is a
+  phase now, and the fixture pins the four.
+- **R16-18** — D91's row said the pages follow "the id cursor each
+  template already sorts on"; the relationship templates did not sort on
+  it. The row and the code comment say what is true.
+- **R16-19** — the integration-gated storage tests did not lint under
+  `-D warnings`: one doc comment sat on a macro invocation in
+  `fingerprint_migration.rs`. It is a comment now, and the workspace
+  lints clean with every test feature on, which the gate list does not
+  ask for and this round did.
+- **R16-20** — cleanup, all introduced by the diff: the canonical-order
+  tail spelled twice (one function), twin string-column decoders (one),
+  the first-N-pairs loop copied four times across two test files (one
+  helper per file), the rollback pause wait pasted three times (one
+  helper), a redundant identifier check, a JSON round trip to read one
+  string cell, a second index-listing template beside an existing helper,
+  helpers defined inside an import block, and one em dash in a script
+  message. Left as they are: `SlowlogSettings` duplicated across two
+  crates (moving it into the library is the owner's call, D93), and the
+  per-type probes a walk pays for types without rows.
+
+## Mutation pass — what stayed green, and what it means
+
+Each mutation reverted one behaviour on the closing tree in the Linux
+build container and ran the fix's named tests. A run that does not
+recompile the crate is discarded: one such stale run reported the
+non-positive case green before a clean run turned it red.
+
+| Mutation | Result |
+|---|---|
+| a late type is never opened (`open_new_types` answers at once once cursors exist) | red: `relationship_stream_meets_a_type_first_written_during_the_walk` |
+| an error does not end the stream (only its cursor is marked done) | red: `bulk_streams_validate_entire_cursor_page_before_yielding_rows` |
+| the page template without a type name is accepted | red: `relationship_stream_reads_each_type_through_its_lsn_index_live` |
+| the store's index list reads as empty at connect | red: `connect_ensures_each_relationship_types_lsn_index_once` |
+| the page predicate loses `r.lsn <= 0` | red: `a_non_positive_relationship_lsn_stops_the_relationship_stream` (the same-page case stays green, as expected: its rows share a positive LSN) |
+| a hydration takes its frontier from the snapshot again | red: `a_hydration_takes_its_frontier_without_the_state_counts` |
+| no relationship LSN index is created | red: the typed-stream test (first pass) |
+| the merge serves the largest LSN first | red: the typed-stream test (first pass) |
+| any type name is accepted | red: the typed-stream test (first pass) |
+| the region page set to 100,000 rows | red: `region_reads_come_in_pages_and_keep_their_limit_live` (round 15's carried check) |
+
+The round's fixture was red on the head-only matrix script and on a
+later edit of the round's own that left a sentence outside its comment.
+
+## Unverified questions — dispositions
+
+- **GNU `mktemp` without X's** (Correctness, Tests): answered, it
+  refuses; R16-6.
+- **Two streams racing on a new type's index** (Correctness): answered by
+  a probe on the copy, the store is single-threaded, the second
+  `CREATE INDEX` gets "already indexed", which the adapter tolerates.
+- **Does the OR predicate use the index at every size?** (Correctness,
+  Product): answered for this graph, `GRAPH.EXPLAIN` of a typed page on
+  the live copy reads `Edge By Index Scan | [r:RelatedTo]`; measured at
+  12,846 rows for the largest type and through the 50,000-edge sweep.
+  A larger type is not measured; carried with D92.
+- **A multiplier of `inf`** (Correctness): answered, it reached
+  `Duration::mul_f64`; the parse refuses it now and the unit test says so.
+- **A graph holding a type name that is not a plain identifier** now
+  refuses to start (Correctness, Security): confirmed by reading; every
+  write template takes its label from the ontology's display name,
+  unquoted, so no product path writes one, and a graph that held one
+  could not be written to anyway. Fail-closed, recorded.
+- **A type named as a Cypher reserved word** (Security): not probed; the
+  same reasoning applies, and a refused connect is the worst case.
+  Carried.
+- **A content row with no LSN** (Tests, Security): every relationship
+  write template stamps `lsn` (both `CREATE` templates and the two
+  re-create paths copy a stored value); the migration fills assertion
+  nodes from the same rows. No path writes one; the old first page would
+  have refused it, the typed page cannot see it. Disclosed in D88's row.
+- **Does a panic text carry the store URL's credentials?** (Security):
+  not reproduced; the client's messages do not format the address.
+  Carried.
+- **Does the `__guidance_pieces!` shape trip the future-incompat lint
+  where a pack expands it?** (Product): answered, a clean check of the
+  three pack crates reports nothing; the lint fires only where the
+  macro's own crate expands it, which D85 fixed.
+- **Does the drop guard's restore complete before the runtime drops?**
+  (Product): the sweep's settings read back restored (10000, 128), and
+  both tests restore explicitly before their verdict as well.
+- **The reseed's other reads** (`count_state_at_rels` under load): R16-5
+  removes the hydration's; the periodic reconcile never called it.
+
+## Lens roster and cost
+
+| Lens | Tier | Findings |
+|---|---|---|
+| Correctness (with Performance, Architecture) | complex | 6 + 2 advisory; architecture clean |
+| Security | standard | 1 low, 1 informational |
+| Tests | complex | 9 |
+| Product / acceptance criteria | complex | 6; D88-3, D90-2 and GENERAL-1 partial at the reviewed tree, Met after the fixes |
+| Cleanup | standard | 10 |
+| Migrations | not fired | no migration paths in the diff |
+| Hazard-class enumeration | not fired | no caller-scaled or sensitive-data trigger: the template's one substitution is an identifier-checked type name from the store's own list |
+
+No PR, so no ticket criteria and no prior findings; branch mode is
+chat-only. Second opinion: not run (not a final pass of a fix loop).
+
+cost: 5 agents (complex 3, standard 2, simple 0), lenses fired 5/9 (not
+fired: Migrations, Hazard-class; Performance and Architecture ran inside
+Correctness), second opinion skipped, pass_type full, execution_mode
+standard.
+
+## Validation of the closing tree
+
+Linux build container, scratch FalkorDB 4.18.11, a copy of the live graph
+for the measurements; the host ran at load 5 to 38 over the afternoon.
+
+- fmt; workspace clippy `-D warnings`; and clippy again with every test
+  feature on (storage and Dreams integration, storage testing, the
+  adapter SDK's and the server's testing), which the gate list does not
+  ask for and this round does.
+- The workspace suite with the matrix's features: 886 passed, 0 failed, 2
+  ignored; doctests; the server's lib tests with the storage testing
+  feature: 25 passed.
+- Every static xtask gate, including the seam inventory (43 seams, no
+  unclaimed suite file; the knob's unit test sits inside the suites that
+  include the module, because a test target of its own would have been an
+  unclaimed suite).
+- storage-conformance with all three legs PASS (in-memory, live Falkor,
+  live Redis fire). Its first pass lost one read-back in
+  `reindex_sized_memory_pieces_stay_under_the_client_ceiling` to the
+  client's response ceiling under load; the rerun at load 6 passed.
+- The live storage set standalone: 86 passed. Live reasoning: 1. Live
+  Dreams: 19 (fire_live 16, journal_live 3).
+- The size sweep, now reading a whole cycle's slowlog: slowest query 58,
+  70 and 70 ms for 5,000, 20,000 and 50,000 edges, every cycle settled.
+- The page-cost measurement on a copy of the live graph: 49 pages, the
+  slowest 6.5 ms, the mean 1.8 ms, 0.09 s of store time. The same test
+  inside the full validation measured 111 ms a page at load 20 and went
+  red on its 20 ms bound: the opt-in bound is a quiet-store measurement,
+  and its message says so now.
+- REL12's fixture on macOS and, inside the Linux container, on GNU tools.
+- CI (ubuntu x64) on `a8d3876`: lint, tests, xtask-gates and fixtures all
+  green, attested; the fixtures shard had been red on `39fed57` for the
+  `mktemp` template (R16-6).
+
+The round's own commits carry the CI run that covers the closing tree.
+
+## What the round leaves open
+
+- **D92**: a region read's pages still scan and sort the whole region on
+  every page (an `id` index per relationship type would make them seek).
+- **D93**: the slowlog guard lives in two crates (owner's call).
+- **REL13 (0.5.9)**: nothing of today is in a release, and the owner's
+  stack is logging D88's symptom under load.

@@ -380,7 +380,7 @@ Each carried question with the check it asked for, on a copy of the
 owner's graph and on the scratch stores of the next day:
 
 - **Which query in a cycle grows with its working set** (hazard,
-  performance). `a_cycles_slowest_query_does_not_grow_with_its_working_set`
+  performance). `a_cycles_slowest_query_stays_under_the_client_ceiling_at_every_working_set_size`
   (`crates/exocortex-dreams/tests/journal_live.rs`, opt-in through
   `EXOCORTEX_SIZE_SWEEP`) seeds a region with 5,000 to 50,000 edges,
   runs a cycle over each and reads the store's slowlog. On the reviewed
