@@ -470,6 +470,9 @@ fn main() -> anyhow::Result<()> {
                     auth_token.clone().unwrap_or_default(),
                 ))
             });
+            // D69: only a standalone session buffers a wrapup that
+            // outlives its submit deadline; it keeps the WAL anyway.
+            let wal_for_tool = live.as_ref().map(|_| wal.clone());
             let tool = exocortex_client::tools::end_session::EndSessionTool {
                 client: exocortex_wire::ingest::v1::ingest_service_client::IngestServiceClient::new(
                     channel,
@@ -487,6 +490,7 @@ fn main() -> anyhow::Result<()> {
                 vc: org_visibility(&org, &user),
                 live,
                 timeouts: Default::default(),
+                wal: wal_for_tool,
             };
             server = server.with_end_session(Arc::new(tool));
         }
@@ -759,7 +763,7 @@ fn verify(
                             red += 1;
                         }
                         println!(
-                            "  {}  wal: {pending} pending entries (drained at startup when a backend is configured)",
+                            "  {}  wal: {pending} pending entries (a standalone session resubmits the wrapups it buffered in the background; what is left drains at startup when a backend is configured)",
                             if pending == 0 { "ok" } else { "RED" }
                         );
 

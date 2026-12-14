@@ -537,6 +537,7 @@ async fn main() -> anyhow::Result<()> {
             },
             live: None,
             timeouts: Default::default(),
+            wal: None,
         };
         let ack = tool
             .handle(submit)

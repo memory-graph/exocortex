@@ -118,7 +118,7 @@ pub async fn drain_once(
 }
 
 /// Apply the R13 triage table to an ack and settle the WAL entry.
-fn settle(wal: &Wal, entry: &WalEntry, ack: IngestAck, report: &mut DrainReport) {
+pub(crate) fn settle(wal: &Wal, entry: &WalEntry, ack: IngestAck, report: &mut DrainReport) {
     if ack.accepted > 0 {
         let backend_lsn = if ack.assigned_lsn > 0 {
             ack.assigned_lsn

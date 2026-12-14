@@ -338,3 +338,245 @@ fn uuid_stub() -> u64 {
         .unwrap()
         .as_nanos() as u64
 }
+
+/// D69: an ingest service that WEDGES the first submit (the node whose
+/// commit outlives the client's deadline) and forwards everything else to
+/// the real server behind it, recording every batch id it was asked for.
+#[derive(Clone)]
+struct WedgesFirstSubmit {
+    inner: exocortex_wire::ingest::v1::ingest_service_client::IngestServiceClient<
+        tonic::transport::Channel,
+    >,
+    submits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[tonic::async_trait]
+impl exocortex_wire::ingest::v1::ingest_service_server::IngestService for WedgesFirstSubmit {
+    type SubmitStreamStream = std::pin::Pin<
+        Box<
+            dyn tonic::codegen::tokio_stream::Stream<
+                    Item = Result<exocortex_wire::ingest::v1::SubmitAck, tonic::Status>,
+                > + Send,
+        >,
+    >;
+
+    async fn submit(
+        &self,
+        request: tonic::Request<exocortex_wire::ingest::v1::IngestBatch>,
+    ) -> Result<tonic::Response<exocortex_wire::ingest::v1::IngestAck>, tonic::Status> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(request.get_ref().batch_id.clone());
+        if self
+            .submits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            unreachable!("the client deadline fires long before the wedge clears")
+        }
+        self.inner.clone().submit(request).await
+    }
+
+    async fn submit_stream(
+        &self,
+        request: tonic::Request<tonic::Streaming<exocortex_wire::ingest::v1::SubmitOne>>,
+    ) -> Result<tonic::Response<Self::SubmitStreamStream>, tonic::Status> {
+        let _ = request;
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn register_source(
+        &self,
+        request: tonic::Request<exocortex_wire::ingest::v1::RegisterSourceRequest>,
+    ) -> Result<tonic::Response<exocortex_wire::ingest::v1::RegisterSourceResponse>, tonic::Status>
+    {
+        self.inner.clone().register_source(request).await
+    }
+
+    async fn fingerprint(
+        &self,
+        request: tonic::Request<exocortex_wire::ingest::v1::FingerprintRequest>,
+    ) -> Result<tonic::Response<exocortex_wire::ingest::v1::FingerprintResponse>, tonic::Status>
+    {
+        self.inner.clone().fingerprint(request).await
+    }
+
+    async fn preflight(
+        &self,
+        request: tonic::Request<exocortex_wire::ingest::v1::IngestBatch>,
+    ) -> Result<tonic::Response<exocortex_wire::ingest::v1::IngestAck>, tonic::Status> {
+        self.inner.clone().preflight(request).await
+    }
+
+    async fn get_validation_manifest(
+        &self,
+        request: tonic::Request<exocortex_wire::ingest::v1::ManifestRequest>,
+    ) -> Result<tonic::Response<exocortex_wire::ingest::v1::ManifestResponse>, tonic::Status> {
+        self.inner.clone().get_validation_manifest(request).await
+    }
+}
+
+/// D69: a wrapup whose submit deadline expires is buffered in the WAL and
+/// resubmitted in the background under the SAME batch id, so the WAL row
+/// settles to Synced and exactly one copy of the memory exists. The
+/// server-side claim on the batch id is what keeps a late commit of the
+/// wedged submit and the resubmit from writing two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_degraded_wrapup_resubmits_under_the_same_batch_id_and_settles() {
+    use exocortex_client::tools::end_session::{
+        EndSessionArgs, EndSessionTool, MemoryDraftInput, PhaseTimeouts,
+    };
+    use exocortex_storage::Storage;
+    use futures::StreamExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "exocortex-wal-degrade-{}-{}",
+        std::process::id(),
+        uuid_stub()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wal = Arc::new(exocortex_client::wal::Wal::open(&dir).unwrap());
+    let onto = Arc::new(
+        exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()]).unwrap(),
+    );
+    let storage = Arc::new(exocortex_storage::InMemoryStorage::new(onto.clone()));
+    let srv = exocortex_ingest::IngestServer::new(storage.clone(), onto.clone(), [5u8; 32]);
+    let real = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let real_addr = real.local_addr().unwrap();
+    tokio::spawn(async move {
+        let incoming = async_stream::stream! {
+            while let Ok((stream, _)) = real.accept().await {
+                yield Ok::<_, std::io::Error>(stream);
+            }
+        };
+        let _ = tonic::transport::Server::builder()
+            .add_service(
+                exocortex_wire::ingest::v1::ingest_service_server::IngestServiceServer::new(srv),
+            )
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    let inner = loop {
+        if let Ok(client) =
+            exocortex_wire::ingest::v1::ingest_service_client::IngestServiceClient::connect(
+                format!("http://{real_addr}"),
+            )
+            .await
+        {
+            break client;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_by_proxy = seen.clone();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    tokio::spawn(async move {
+        let incoming = async_stream::stream! {
+            while let Ok((stream, _)) = proxy.accept().await {
+                yield Ok::<_, std::io::Error>(stream);
+            }
+        };
+        let _ = tonic::transport::Server::builder()
+            .add_service(
+                exocortex_wire::ingest::v1::ingest_service_server::IngestServiceServer::new(
+                    WedgesFirstSubmit {
+                        inner,
+                        submits: Arc::new(AtomicUsize::new(0)),
+                        seen: seen_by_proxy,
+                    },
+                ),
+            )
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    let channel = loop {
+        if let Ok(channel) = tonic::transport::Endpoint::from_shared(format!("http://{proxy_addr}"))
+            .unwrap()
+            .connect()
+            .await
+        {
+            break channel;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let tool = EndSessionTool {
+        client: exocortex_wire::ingest::v1::ingest_service_client::IngestServiceClient::new(
+            channel,
+        ),
+        org_id: "org".into(),
+        fingerprint: onto.fingerprint.0,
+        hmac_key: [5u8; 32],
+        node_id: "degrade-test".into(),
+        agent_id: "tester".into(),
+        auth_token: None,
+        ontology: onto.clone(),
+        cache: None,
+        vc: exocortex_ops::VisibilityContext {
+            user_id: "tester".into(),
+            org_id: "org".into(),
+            project_ids: Default::default(),
+            team_ids: Default::default(),
+            max_visibility: exocortex_kernel::Visibility::Org,
+        },
+        live: None,
+        timeouts: PhaseTimeouts {
+            register: std::time::Duration::from_secs(5),
+            submit: std::time::Duration::from_millis(300),
+        },
+        wal: Some(wal.clone()),
+    };
+    let ack = tool
+        .handle(EndSessionArgs {
+            session_id: Some("degraded-session".into()),
+            project_id: "p".into(),
+            team_id: None,
+            memories: vec![MemoryDraftInput {
+                draft_key: "d1".into(),
+                memory_type: "Fix".into(),
+                title: "buffered wrapup".into(),
+                content: "A wrapup that outlived its submit deadline.".into(),
+                visibility: "org".into(),
+                tags: vec![],
+            }],
+            edges: vec![],
+        })
+        .await
+        .expect("the wrapup is buffered, not lost");
+    assert!(ack.sync_pending, "the ack says the wrapup is only buffered");
+    assert_eq!(ack.local_lsns, vec![1], "one WAL row");
+
+    // The background resubmit: the proxy forwards it to the real server.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let state = loop {
+        let state = wal.entry(1).unwrap().expect("the WAL row").state;
+        if !matches!(state, WalState::Pending) || std::time::Instant::now() > deadline {
+            break state;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(
+        matches!(state, WalState::Synced { backend_lsn } if backend_lsn > 0),
+        "the resubmit settles the row: {state:?}"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the wedged submit and the resubmit: {seen:?}"
+    );
+    assert_eq!(seen[0], seen[1], "both carry one batch id");
+    let mut copies = 0;
+    let mut memories = storage.stream_all_memories().await;
+    while let Some(Ok(memory)) = memories.next().await {
+        if memory.title == "buffered wrapup" {
+            copies += 1;
+        }
+    }
+    assert_eq!(copies, 1, "exactly one copy of the memory exists");
+}

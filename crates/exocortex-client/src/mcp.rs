@@ -55,6 +55,179 @@ pub struct ExocortexMcp {
     /// object so a degraded store is never silent.
     sync_health: Option<crate::sync::StreamErrorCell>,
 }
+/// The rows one session wrapup buffers in the WAL: the kernel drafts with
+/// their edge hints, the ids a later drain submits them under, the keys and
+/// tags the row keeps beside them, and the content-bound batch id.
+/// Validated here with the same kernel validator ingest runs (W2), so a
+/// batch cannot succeed or fail by which transport carried it.
+pub(crate) struct WalRowParts {
+    pub session_id: String,
+    pub batch_id: String,
+    pub drafts: Vec<exocortex_kernel::MemoryDraft>,
+    pub memory_ids: Vec<exocortex_kernel::MemoryId>,
+    pub draft_keys: Vec<String>,
+    pub tags: Vec<Vec<String>>,
+}
+
+pub(crate) fn wal_row_parts(
+    ontology: &exocortex_kernel::Ontology,
+    org: &str,
+    user: &str,
+    args: &EndSessionArgs,
+) -> Result<WalRowParts, (&'static str, String)> {
+    use exocortex_kernel::{MemoryDraft, MemoryId};
+    // §4.8: the MCP layer has already stamped the default id; an
+    // explicit one rides through untouched.
+    let session_id = args.session_id.clone().unwrap_or_default();
+    if session_id.is_empty() {
+        return Err(("invalid-params", "session_id required".into()));
+    }
+    if args.memories.is_empty() || args.memories.len() > 5 {
+        return Err(("invalid-params", "memories: expected 1..=5".into()));
+    }
+    let now = chrono::Utc::now();
+    // W1/IN7/CL1: ONE canonical derivation (drain::content_batch_id): the
+    // WAL stamp and a live submission of the same content hit one server
+    // idempotency entry.
+    let batch_id = crate::drain::content_batch_id(&session_id, &args.memories, &args.edges);
+    let draft_keys: Vec<String> = args.memories.iter().map(|m| m.draft_key.clone()).collect();
+    let tags: Vec<Vec<String>> = args.memories.iter().map(|m| m.tags.clone()).collect();
+    let mut ids: Vec<(String, MemoryId)> = Vec::with_capacity(args.memories.len());
+    let mut drafts: Vec<MemoryDraft> = Vec::with_capacity(args.memories.len());
+    for m in &args.memories {
+        let memory_type = ontology.memory_type_id(&m.memory_type).ok_or_else(|| {
+            (
+                "unknown-memory-type",
+                format!("unknown memory type `{}`", m.memory_type),
+            )
+        })?;
+        let visibility = match m.visibility.to_lowercase().as_str() {
+            "private" => exocortex_kernel::Visibility::Private,
+            "project" => exocortex_kernel::Visibility::Project,
+            "team" => exocortex_kernel::Visibility::Team,
+            "org" => exocortex_kernel::Visibility::Org,
+            other => return Err(("invalid-params", format!("unknown visibility `{other}`"))),
+        };
+        // W2 (audit): the buffered path runs the SAME kernel validator as
+        // ingest — title/content bounds, no-widening — so a batch cannot
+        // succeed or fail based on which transport carried it.
+        let context = exocortex_kernel::MemoryContext {
+            timestamp: now,
+            // D31: empty normalizes to None, matching team_id below — an
+            // unscoped row must not claim a phantom project.
+            project_id: (!args.project_id.is_empty()).then(|| args.project_id.clone().into()),
+            project_path: None,
+            team_id: args
+                .team_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(Into::into),
+            tenant_id: Some(org.into()),
+            session_id: Some(session_id.clone().into()),
+            user_id: Some(user.into()),
+            created_by: None,
+            files_involved: Default::default(),
+            languages: Default::default(),
+            frameworks: Default::default(),
+            technologies: Default::default(),
+            git_commit: None,
+            git_branch: None,
+            working_directory: None,
+            entities: Default::default(),
+            additional_metadata: serde_json::Value::Null,
+        };
+        let probe = MemoryDraft {
+            memory_type,
+            title: m.title.clone().into(),
+            content: m.content.clone(),
+            summary: None,
+            visibility,
+            context: context.clone(),
+            edge_hints: Default::default(),
+            external_key: None,
+        };
+        if let Err(e) = exocortex_kernel::validator::validate_draft(
+            ontology,
+            &probe,
+            exocortex_kernel::validator::SourceCeiling {
+                source: "offline-wal",
+                ceiling: exocortex_kernel::Visibility::Org,
+            },
+        ) {
+            return Err(("validation", e.to_string()));
+        }
+        let id = MemoryId::new_v7();
+        let draft = MemoryDraft {
+            memory_type,
+            title: m.title.clone().into(),
+            content: m.content.clone(),
+            summary: None,
+            visibility,
+            context,
+            edge_hints: Default::default(),
+            external_key: None,
+        };
+        ids.push((m.draft_key.clone(), id));
+        drafts.push(draft);
+    }
+    // Edge hints become typed hints against the assigned ids, attached to
+    // the draft named by from_draft_key. §4.5: a to_memory_id edge targets
+    // an EXISTING memory — the hex id is used directly and existence/triple
+    // is checked at commit (drain) time.
+    for e in &args.edges {
+        let Some(src) = ids.iter().position(|(k, _)| *k == e.from_draft_key) else {
+            return Err((
+                "invalid-params",
+                format!("edge references unknown draft_key `{}`", e.from_draft_key),
+            ));
+        };
+        let to = if !e.to_memory_id.is_empty() {
+            let Some(to) = MemoryId::parse_hex(&e.to_memory_id) else {
+                return Err((
+                    "invalid-params",
+                    format!(
+                        "to_memory_id `{}` is not a 32-hex memory id",
+                        e.to_memory_id
+                    ),
+                ));
+            };
+            to
+        } else {
+            let Some((_, to)) = ids.iter().find(|(k, _)| *k == e.to_draft_key) else {
+                return Err((
+                    "invalid-params",
+                    format!("edge references unknown draft_key `{}`", e.to_draft_key),
+                ));
+            };
+            *to
+        };
+        let Some(kind) = ontology.kind_id(&e.kind) else {
+            return Err((
+                "unknown-kind",
+                format!("unknown relationship kind `{}`", e.kind),
+            ));
+        };
+        drafts[src].edge_hints.push(exocortex_kernel::EdgeHint {
+            kind,
+            to,
+            strength: if e.strength == 0.0 {
+                None
+            } else {
+                Some(e.strength)
+            },
+            confidence: None,
+        });
+    }
+    let memory_ids: Vec<MemoryId> = ids.into_iter().map(|(_, id)| id).collect();
+    Ok(WalRowParts {
+        session_id,
+        batch_id,
+        drafts,
+        memory_ids,
+        draft_keys,
+        tags,
+    })
+}
 
 impl ExocortexMcp {
     /// Build the server over a cache.
@@ -343,156 +516,15 @@ impl ExocortexMcp {
         ontology: &exocortex_kernel::Ontology,
         args: EndSessionArgs,
     ) -> Result<String, String> {
-        use exocortex_kernel::{MemoryDraft, MemoryId};
-        // §4.8: the MCP layer has already stamped the default id; an
-        // explicit one rides through untouched.
-        let session_id = args.session_id.clone().unwrap_or_default();
-        if session_id.is_empty() {
-            return Err(json_error("invalid-params", "session_id required"));
-        }
-        if args.memories.is_empty() || args.memories.len() > 5 {
-            return Err(json_error("invalid-params", "memories: expected 1..=5"));
-        }
-        let now = chrono::Utc::now();
-        // W1/IN7/CL1: capture the rebuild inputs BEFORE the loop consumes
-        // the drafts. One canonical derivation (drain::content_batch_id):
-        // the offline WAL stamp and a later online submission of the same
-        // content hit one server idempotency entry.
-        let batch_id = crate::drain::content_batch_id(&session_id, &args.memories, &args.edges);
-        let draft_keys: Vec<String> = args.memories.iter().map(|m| m.draft_key.clone()).collect();
-        let tags: Vec<Vec<String>> = args.memories.iter().map(|m| m.tags.clone()).collect();
-        let mut ids: Vec<(String, MemoryId)> = Vec::with_capacity(args.memories.len());
-        let mut drafts: Vec<MemoryDraft> = Vec::with_capacity(args.memories.len());
-        for m in args.memories {
-            let memory_type = ontology.memory_type_id(&m.memory_type).ok_or_else(|| {
-                json_error(
-                    "unknown-memory-type",
-                    format!("unknown memory type `{}`", m.memory_type),
-                )
-            })?;
-            let visibility = match m.visibility.to_lowercase().as_str() {
-                "private" => exocortex_kernel::Visibility::Private,
-                "project" => exocortex_kernel::Visibility::Project,
-                "team" => exocortex_kernel::Visibility::Team,
-                "org" => exocortex_kernel::Visibility::Org,
-                other => {
-                    return Err(json_error(
-                        "invalid-params",
-                        format!("unknown visibility `{other}`"),
-                    ))
-                }
-            };
-            // W2 (audit): the offline path runs the SAME kernel validator
-            // as ingest — title/content bounds, no-widening — so a batch
-            // cannot succeed or fail based on which transport carried it.
-            let context = exocortex_kernel::MemoryContext {
-                timestamp: now,
-                // D31: empty normalizes to None, matching team_id below
-                // — an unscoped row must not claim a phantom project.
-                project_id: (!args.project_id.is_empty()).then(|| args.project_id.clone().into()),
-                project_path: None,
-                team_id: args
-                    .team_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .map(Into::into),
-                tenant_id: Some(self.vc.org_id.clone()),
-                session_id: Some(session_id.clone().into()),
-                user_id: Some(self.vc.user_id.clone()),
-                created_by: None,
-                files_involved: Default::default(),
-                languages: Default::default(),
-                frameworks: Default::default(),
-                technologies: Default::default(),
-                git_commit: None,
-                git_branch: None,
-                working_directory: None,
-                entities: Default::default(),
-                additional_metadata: serde_json::Value::Null,
-            };
-            let probe = MemoryDraft {
-                memory_type,
-                title: m.title.clone().into(),
-                content: m.content.clone(),
-                summary: None,
-                visibility,
-                context: context.clone(),
-                edge_hints: Default::default(),
-                external_key: None,
-            };
-            if let Err(e) = exocortex_kernel::validator::validate_draft(
-                ontology,
-                &probe,
-                exocortex_kernel::validator::SourceCeiling {
-                    source: "offline-wal",
-                    ceiling: exocortex_kernel::Visibility::Org,
-                },
-            ) {
-                return Err(json_error("validation", e.to_string()));
-            }
-            let id = MemoryId::new_v7();
-            let draft = MemoryDraft {
-                memory_type,
-                title: m.title.into(),
-                content: m.content,
-                summary: None,
-                visibility,
-                context,
-                edge_hints: Default::default(),
-                external_key: None,
-            };
-            ids.push((m.draft_key, id));
-            drafts.push(draft);
-        }
-        // Edge hints become typed hints against the assigned ids, attached to
-        // the draft named by from_draft_key. §4.5: a to_memory_id edge
-        // targets an EXISTING memory — the hex id is used directly and
-        // existence/triple is checked at commit (drain) time.
-        for e in &args.edges {
-            let Some(src) = ids.iter().position(|(k, _)| *k == e.from_draft_key) else {
-                return Err(json_error(
-                    "invalid-params",
-                    format!("edge references unknown draft_key `{}`", e.from_draft_key),
-                ));
-            };
-            let to = if !e.to_memory_id.is_empty() {
-                let Some(to) = MemoryId::parse_hex(&e.to_memory_id) else {
-                    return Err(json_error(
-                        "invalid-params",
-                        format!(
-                            "to_memory_id `{}` is not a 32-hex memory id",
-                            e.to_memory_id
-                        ),
-                    ));
-                };
-                to
-            } else {
-                let Some((_, to)) = ids.iter().find(|(k, _)| *k == e.to_draft_key) else {
-                    return Err(json_error(
-                        "invalid-params",
-                        format!("edge references unknown draft_key `{}`", e.to_draft_key),
-                    ));
-                };
-                *to
-            };
-            let Some(kind) = ontology.kind_id(&e.kind) else {
-                return Err(json_error(
-                    "unknown-kind",
-                    format!("unknown relationship kind `{}`", e.kind),
-                ));
-            };
-            drafts[src].edge_hints.push(exocortex_kernel::EdgeHint {
-                kind,
-                to,
-                strength: if e.strength == 0.0 {
-                    None
-                } else {
-                    Some(e.strength)
-                },
-                confidence: None,
-            });
-        }
-        let memory_ids: Vec<MemoryId> = ids.into_iter().map(|(_, id)| id).collect();
+        let crate::mcp::WalRowParts {
+            session_id,
+            batch_id,
+            drafts,
+            memory_ids,
+            draft_keys,
+            tags,
+        } = crate::mcp::wal_row_parts(ontology, self.org.as_ref(), self.vc.user_id.as_ref(), &args)
+            .map_err(|(code, detail)| json_error(code, detail))?;
         // D49: stamp the org/user partition so --verify can enumerate
         // the WAL's partitions and catch a mis-wired --org/--user pair.
         let org = self.org.to_string();
