@@ -16,8 +16,8 @@ use exocortex_kernel::{
     Visibility, LSN,
 };
 use exocortex_storage::{
-    IngestBatchKey, IngestCommitOutcome, IngestRegionDelta, PostIngestEffect, RegionKey, Storage,
-    VisibilityContext,
+    types::project_granted, IngestBatchKey, IngestCommitOutcome, IngestRegionDelta,
+    PostIngestEffect, RegionKey, Storage, VisibilityContext,
 };
 use exocortex_wire::ingest::v1::{
     ingest_service_server::IngestService, FingerprintRequest, FingerprintResponse, IngestAck,
@@ -673,14 +673,12 @@ impl<S: Storage> IngestServer<S> {
             let requested_team = metadata
                 .map(|metadata| metadata.team_id.as_str())
                 .filter(|id| !id.is_empty());
+            // The same membership check the read paths run: a principal
+            // holding the every-project wildcard may author a project row
+            // in any project, as it may already read one in any project.
             if !self.allow_personal_scopes
                 && vis == Visibility::Project
-                && !requested_project.is_some_and(|id| {
-                    principal
-                        .project_ids
-                        .iter()
-                        .any(|allowed| allowed.as_str() == id)
-                })
+                && !requested_project.is_some_and(|id| project_granted(id, &principal.project_ids))
             {
                 return Err(RejectCode::VisibilityWidening);
             }

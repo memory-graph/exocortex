@@ -721,7 +721,9 @@ fn discovery_visible(
     if record.region.org != "*" && record.region.org.as_str() != vc.org_id.as_str() {
         return false;
     }
-    if record.region.project != "*" && !vc.project_ids.contains(&record.region.project) {
+    if record.region.project != "*"
+        && !exocortex_storage::types::project_granted(&record.region.project, &vc.project_ids)
+    {
         return false;
     }
     let from = endpoints.iter().find(|memory| memory.id == record.from);
@@ -1281,6 +1283,94 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("hydration exceeds"));
+    }
+
+    /// The every-project wildcard is the standalone principal's form: a
+    /// subscriber holding it is a member of every project, so a discovery
+    /// in a concrete region reaches it. The region check compared project
+    /// ids exactly, so that subscriber never received one.
+    #[test]
+    fn a_wildcard_subscriber_receives_a_discovery_in_a_concrete_region() {
+        let now = chrono::Utc::now();
+        let make_memory = |title: &str| Memory {
+            rights: None,
+            id: MemoryId::new_v7(),
+            memory_type: 3,
+            title: title.into(),
+            content: "row".into(),
+            summary: None,
+            tags: Default::default(),
+            visibility: Visibility::Project,
+            provenance: Provenance::Asserted {
+                author: "test".into(),
+                producer_kind: None,
+            },
+            context: MemoryContext {
+                timestamp: now,
+                project_id: Some("project-a".into()),
+                project_path: None,
+                team_id: None,
+                tenant_id: Some("org".into()),
+                session_id: None,
+                user_id: Some("user".into()),
+                created_by: None,
+                files_involved: Default::default(),
+                languages: Default::default(),
+                frameworks: Default::default(),
+                technologies: Default::default(),
+                git_commit: None,
+                git_branch: None,
+                working_directory: None,
+                entities: Default::default(),
+                additional_metadata: serde_json::Value::Null,
+            },
+            importance: exocortex_kernel::memory::F01::new(0.5).unwrap(),
+            confidence: exocortex_kernel::memory::F01::new(0.8).unwrap(),
+            effectiveness: None,
+            usage_count: 0,
+            valid_from: now,
+            valid_until: None,
+            recorded_at: now,
+            invalidated_by: None,
+            embedding: None,
+            lsn: LSN::new_local(0),
+        };
+        let from = make_memory("from");
+        let to = make_memory("to");
+        let record = DiscoveryRecord {
+            discovery_id: "discovery-wildcard".into(),
+            region: RegionKey {
+                org: "org".into(),
+                project: "project-a".into(),
+                memory_type: 3,
+            },
+            from: from.id,
+            to: to.id,
+            discovery_type: "transitive".into(),
+            quality: 0.8,
+            via_types: [1, 2],
+            discovery_cycle_id: "cycle".into(),
+            discovered_at: now,
+        };
+        let mut wildcard = VisibilityContext {
+            user_id: "user".into(),
+            org_id: "org".into(),
+            project_ids: Default::default(),
+            team_ids: Default::default(),
+            max_visibility: Visibility::Org,
+        };
+        wildcard.project_ids.push("*".into());
+        assert!(
+            super::discovery_visible(&record, &[from.clone(), to.clone()], &wildcard),
+            "the wildcard is membership in every project"
+        );
+        let mut outsider = wildcard;
+        outsider.project_ids.clear();
+        outsider.project_ids.push("project-b".into());
+        assert!(
+            !super::discovery_visible(&record, &[from, to], &outsider),
+            "another project's member still does not see it"
+        );
     }
 
     #[tokio::test]

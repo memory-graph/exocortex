@@ -530,9 +530,23 @@ async fn authenticated_principal_is_required_and_authoritatively_scopes_writes()
         .any(|row| row.code == RejectCode::VisibilityWidening as i32));
 
     let mut allowed = tonic::Request::new(scoped_batch("allowed", "scope-allowed"));
-    allowed.extensions_mut().insert(principal);
+    allowed.extensions_mut().insert(principal.clone());
     let accepted = srv.submit(allowed).await.unwrap().into_inner();
     assert!(accepted.accepted > 0, "{:?}", accepted.rejections);
+
+    // The every-project wildcard is one membership on every path: a
+    // principal holding it could always read a project row in any
+    // project, and authors one there too.
+    let mut wildcard = principal;
+    wildcard.project_ids = ["*".into()].into_iter().collect();
+    let mut widened = tonic::Request::new(scoped_batch("any-project", "scope-wildcard"));
+    widened.extensions_mut().insert(wildcard);
+    let accepted = srv.submit(widened).await.unwrap().into_inner();
+    assert!(
+        accepted.accepted > 0,
+        "a wildcard principal authors a project row in any project: {:?}",
+        accepted.rejections
+    );
 
     let mut memories = srv.storage.stream_all_memories().await;
     let scoped = loop {

@@ -472,11 +472,14 @@ pub struct DiscoveryAcceptance {
     pub audit: AuditEvent,
 }
 
-/// §17.2 project membership with the every-project wildcard: a literal
-/// `"*"` grant (the standalone principal's form — the same wildcard
-/// `sse.rs`'s discovery filter already honors) matches any project row.
-fn project_granted(project: &SmolStr, granted: &[SmolStr]) -> bool {
-    granted.iter().any(|id| id == project || id == "*")
+/// §17.2 project membership, the one check every path runs: reading a
+/// project row, delivering a discovery, and ingest's write-time widening
+/// check. A literal `"*"` grant is the every-project membership (the
+/// standalone principal's form).
+pub fn project_granted(project: &str, granted: &[impl AsRef<str>]) -> bool {
+    granted
+        .iter()
+        .any(|id| id.as_ref() == project || id.as_ref() == "*")
 }
 
 /// One authoritative §17.2 memory visibility decision, shared by storage and
