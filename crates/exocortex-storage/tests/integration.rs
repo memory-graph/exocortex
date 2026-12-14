@@ -20,7 +20,7 @@ use exocortex_storage::{
     IngestCommitOutcome, IngestEffectBacklog, IngestRegionDelta, Invalidation, LeaseKey,
     MemoryFilter, OwnerLease, PostIngestEffect, RegionKey, Storage, StorageError, TraversalSpec,
     VisibilityContext, CHUNKED_COMMIT_ROWS, MAX_COMPOUND_BATCH_ROWS, MAX_INGEST_EFFECT_ATTEMPTS,
-    MEMORY_ROWS_PER_COMMIT, MEMORY_ROW_BODIES,
+    MEMORY_ROWS_PER_COMMIT,
 };
 use futures::StreamExt;
 use std::sync::Arc;
@@ -3492,15 +3492,155 @@ itest!(bulk_streams_fetch_pages_only_when_consumed, {
         "dropping an early memory consumer must not fetch the terminal page"
     );
 
+    let types = s.relationship_types_for_testing().await.unwrap().len() as u64;
     let mut relationships = s.stream_all_relationships().await;
     relationships.next().await.unwrap().unwrap();
     drop(relationships);
     assert_eq!(
         s.take_stream_page_counts(),
-        (0, 1),
-        "dropping an early relationship consumer must not fetch the terminal page"
+        (0, types),
+        "dropping an early relationship consumer fetches one page per type and no terminal page"
     );
 });
+
+itest!(
+    relationship_stream_reads_each_type_through_its_lsn_index_live,
+    {
+        let s = connect("stream-types").await;
+        use exocortex_kernel::kinds::{CAUSES, FIXES, SOLVES};
+        // One kind with more rows than a page holds, two with a single row,
+        // written between its chunks so the types' LSNs interleave.
+        const MEMBERS: usize = 25;
+        const WIDE: usize = 600;
+        let rows: Vec<Memory> = (0..MEMBERS)
+            .map(|index| mem(&format!("stream-type-{index}"), 3, Visibility::Org))
+            .collect();
+        for chunk in rows.chunks(21) {
+            s.upsert_batch(chunk, &[]).await.unwrap();
+        }
+        let mut wide = Vec::with_capacity(WIDE);
+        'pairs: for from in &rows {
+            for to in &rows {
+                if from.id != to.id {
+                    wide.push((from.id, to.id));
+                    if wide.len() == WIDE {
+                        break 'pairs;
+                    }
+                }
+            }
+        }
+        let narrow = [rows[0].id, rows[1].id];
+        for (index, chunk) in wide.chunks(64).enumerate() {
+            let relationships: Vec<_> = chunk
+                .iter()
+                .map(|(from, to)| rel(*from, *to, SOLVES.0))
+                .collect();
+            s.upsert_batch(&[], &relationships).await.unwrap();
+            if index == 0 {
+                s.upsert_batch(&[], &[rel(narrow[0], narrow[1], FIXES.0)])
+                    .await
+                    .unwrap();
+            }
+            if index == 4 {
+                s.upsert_batch(&[], &[rel(narrow[1], narrow[0], CAUSES.0)])
+                    .await
+                    .unwrap();
+            }
+        }
+        let expected_types = [
+            "Solves", "SolvedBy", "Fixes", "FixedBy", "Causes", "CausedBy",
+        ];
+        s.take_stream_page_counts();
+        let mut stream = s.stream_all_relationships().await;
+        let mut streamed = Vec::new();
+        while let Some(row) = stream.next().await {
+            streamed.push(row.expect("every row decodes"));
+        }
+        let indexes = s
+            .query_cypher(&CypherQuery {
+                template_id: "integration_relationship_indexes",
+                params: serde_json::json!({}),
+                read_only: true,
+                deadline: Utc::now() + Duration::seconds(5),
+            })
+            .await
+            .unwrap();
+        for name in expected_types {
+            let indexed = indexes.rows.iter().any(|row| {
+                row[0].as_str() == Some(name)
+                    && row[3].as_str() == Some("RELATIONSHIP")
+                    && row[1].as_array().is_some_and(|properties| {
+                        properties.iter().any(|property| property == "lsn")
+                    })
+            });
+            assert!(indexed, "{name} carries an index on its LSN");
+        }
+
+        let types = s.relationship_types_for_testing().await.unwrap();
+        let empty_types = types
+            .iter()
+            .filter(|name| !expected_types.contains(&name.as_str()))
+            .count() as u64;
+        assert_eq!(
+            s.take_stream_page_counts().1,
+            8 + empty_types,
+            "two pages for each wide type, one for each narrow type and one for each type without rows"
+        );
+
+        let untyped = s
+            .query_cypher(&CypherQuery {
+                template_id: "integration_untyped_relationship_rows",
+                params: serde_json::json!({}),
+                read_only: true,
+                deadline: Utc::now() + Duration::seconds(5),
+            })
+            .await
+            .unwrap();
+        let mut expected_lsns: Vec<u64> = untyped
+            .rows
+            .iter()
+            .map(|row| row[1].as_u64().expect("a row LSN"))
+            .collect();
+        expected_lsns.sort_unstable();
+        let streamed_lsns: Vec<u64> = streamed.iter().map(|row| row.lsn.value).collect();
+        assert_eq!(streamed_lsns, expected_lsns, "every row, in LSN order");
+        assert!(
+            streamed
+                .windows(2)
+                .all(|pair| { (pair[0].lsn.value, pair[0].id) <= (pair[1].lsn.value, pair[1].id) }),
+            "the merge keeps global LSN order"
+        );
+        let kinds: std::collections::HashSet<_> = streamed.iter().map(|row| row.kind).collect();
+        assert_eq!(kinds.len(), 6, "both directions of all three kinds");
+        let fixes = streamed
+            .iter()
+            .position(|row| row.kind == FIXES)
+            .expect("the narrow Fixes row is in the stream");
+        assert!(
+            fixes >= 64 && fixes + 64 < streamed.len(),
+            "a narrow type's row is served between the wide type's (at {fixes} of {})",
+            streamed.len()
+        );
+
+        let refused = s
+            .query_cypher(&CypherQuery {
+                template_id: "stream_relationships_page",
+                params: serde_json::json!({
+                    "after_lsn": 0, "limit": 5,
+                    "rel_type": "Solves)->() MATCH (n) DELETE n //",
+                }),
+                read_only: true,
+                deadline: Utc::now() + Duration::seconds(5),
+            })
+            .await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("not a plain identifier")),
+            "a type name is only ever an identifier, got {refused:?}"
+        );
+    }
+);
 
 itest!(
     bulk_streams_validate_entire_cursor_page_before_yielding_rows,
@@ -4500,3 +4640,124 @@ itest!(connect_reclaims_journal_fragments_no_active_journal_owns, {
         .expect("the active journal still recovers");
     assert_eq!(active.cycle_id.as_str(), "live-cycle");
 });
+
+/// D88's measurement, opt-in: `EXOCORTEX_REAL_GRAPH_FALKOR_URL` names a
+/// store holding a copy of a real graph under its live name. Connecting
+/// creates each type's LSN index; the test then walks the relationship
+/// stream and reads every page's store time from the slowlog. No page may
+/// cost what the untyped page did, a scan and sort of every edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn relationship_stream_page_cost_on_a_real_graph_copy() {
+    let Ok(url) = std::env::var("EXOCORTEX_REAL_GRAPH_FALKOR_URL") else {
+        eprintln!(
+            "SKIP relationship_stream_page_cost_on_a_real_graph_copy: \
+             EXOCORTEX_REAL_GRAPH_FALKOR_URL is unset; the measurement is opt-in"
+        );
+        return;
+    };
+    let multiplier: f64 = std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1.0);
+    let redis_url = url.replacen("falkor://", "redis://", 1);
+    let s = FalkorStorage::connect(
+        FalkorConfig {
+            falkor_url: url,
+            redis_url: redis_url.clone(),
+            graph_name: "exocortex-personal".into(),
+            org_id: "personal".into(),
+            node_id: "stream-cost".into(),
+        },
+        composed_ontology(),
+    )
+    .await
+    .expect("connect over the copy");
+    let mut conn = redis::Client::open(redis_url)
+        .expect("a Redis URL")
+        .get_connection_manager()
+        .await
+        .expect("connect to the copy's store");
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("slowlog-log-slower-than")
+        .arg(0)
+        .query_async(&mut conn)
+        .await
+        .expect("record every query");
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("slowlog-max-len")
+        .arg(4096)
+        .query_async(&mut conn)
+        .await
+        .expect("room for every page on the slowlog");
+    let _: () = redis::cmd("SLOWLOG")
+        .arg("RESET")
+        .query_async(&mut conn)
+        .await
+        .expect("reset the slowlog");
+
+    let started = std::time::Instant::now();
+    let mut stream = s.stream_all_relationships().await;
+    let mut rows = 0u64;
+    while let Some(row) = stream.next().await {
+        row.expect("every row decodes");
+        rows += 1;
+    }
+    let walk = started.elapsed();
+
+    let reply: redis::Value = redis::cmd("SLOWLOG")
+        .arg("GET")
+        .arg(5000)
+        .query_async(&mut conn)
+        .await
+        .expect("read the slowlog");
+    let mut slowest_ms = 0.0_f64;
+    let mut pages = 0_u64;
+    let mut total_ms = 0.0_f64;
+    if let redis::Value::Array(entries) = reply {
+        for entry in entries {
+            let redis::Value::Array(fields) = entry else {
+                continue;
+            };
+            // The CYPHER prefix lists the page's parameters in hash-map
+            // order, so the page is recognized by any of them.
+            let is_page = match fields.get(3) {
+                Some(redis::Value::Array(args)) => matches!(
+                    args.get(2),
+                    Some(redis::Value::BulkString(cypher)) if cypher.windows(9).any(|window| window == b"after_lsn")
+                ),
+                _ => false,
+            };
+            if !is_page {
+                continue;
+            }
+            if let Some(redis::Value::Int(micros)) = fields.get(2) {
+                pages += 1;
+                total_ms += *micros as f64 / 1000.0;
+                slowest_ms = slowest_ms.max(*micros as f64 / 1000.0);
+            }
+        }
+    }
+    eprintln!(
+        "REAL_GRAPH_STREAM rows={rows} pages={pages} slowest_page_ms={slowest_ms:.2} \
+         mean_page_ms={:.2} store_s={:.2} walk_s={:.2}",
+        if pages == 0 {
+            0.0
+        } else {
+            total_ms / pages as f64
+        },
+        total_ms / 1000.0,
+        walk.as_secs_f64()
+    );
+    assert!(rows > 0, "the copy holds relationships");
+    assert_eq!(
+        pages,
+        s.take_stream_page_counts().1,
+        "every page the walk fetched is on the slowlog"
+    );
+    assert!(
+        slowest_ms < 20.0 * multiplier,
+        "a page of the relationship stream took {slowest_ms:.1} ms: the scan-and-sort page is back (D88)"
+    );
+}

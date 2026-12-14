@@ -61,6 +61,8 @@ pub struct FalkorStorage {
     /// Compatibility fingerprints recognized from producers (OC-PRD
     /// D2): current first, then the pinned record's history.
     recognized: Vec<[u8; 32]>,
+    /// D88: relationship types whose LSN index this process ensured.
+    indexed_relationship_types: std::sync::Mutex<std::collections::HashSet<String>>,
     lsn_key: String,
     channel: String,
     publication_claim_seq: AtomicU64,
@@ -412,6 +414,130 @@ fn decode_settled_ingest(row: &[FalkorValue]) -> Result<SettledIngestBatch, Stor
     })
 }
 
+/// A relationship type name is substituted into a typed pattern, so it must
+/// be a plain identifier (D88). Names come from the graph's own type list
+/// and the ontology's display names.
+fn plain_identifier(name: &str) -> Result<&str, StorageError> {
+    let mut chars = name.chars();
+    let plain = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|rest| rest.is_ascii_alphanumeric() || rest == '_');
+    if plain {
+        Ok(name)
+    } else {
+        Err(StorageError::Backend(format!(
+            "relationship type {name:?} is not a plain identifier"
+        )))
+    }
+}
+
+/// D88: rows per page of the relationship stream.
+const STREAM_PAGE_ROWS: u32 = 500;
+
+/// D88: the relationship stream's state. Each relationship type of the
+/// graph has its own LSN cursor and page; rows are served in global LSN
+/// order, so the stream reads exactly as one query ordered by LSN would.
+struct TypedRelationshipStream<'a> {
+    storage: &'a FalkorStorage,
+    cursors: Vec<TypeCursor>,
+}
+
+struct TypeCursor {
+    relationship_type: String,
+    after_lsn: u64,
+    page: std::collections::VecDeque<(u64, Result<Relationship, StorageError>)>,
+    done: bool,
+}
+
+impl<'a> TypedRelationshipStream<'a> {
+    fn new(storage: &'a FalkorStorage) -> Self {
+        Self {
+            storage,
+            cursors: Vec::new(),
+        }
+    }
+
+    /// Bring rows within reach. `Ok(false)` ends the stream.
+    async fn load(&mut self) -> Result<bool, StorageError> {
+        if self.cursors.is_empty() {
+            for relationship_type in self.storage.relationship_types().await? {
+                self.storage
+                    .ensure_relationship_lsn_index(&relationship_type)
+                    .await?;
+                self.cursors.push(TypeCursor {
+                    relationship_type,
+                    after_lsn: 0,
+                    page: Default::default(),
+                    done: false,
+                });
+            }
+        }
+        let pending: Vec<usize> = (0..self.cursors.len())
+            .filter(|index| !self.cursors[*index].done && self.cursors[*index].page.is_empty())
+            .collect();
+        let pages = futures::future::join_all(pending.iter().map(|index| {
+            self.storage.relationship_page(
+                &self.cursors[*index].relationship_type,
+                self.cursors[*index].after_lsn,
+            )
+        }))
+        .await;
+        for (index, page) in pending.into_iter().zip(pages) {
+            let cursor = &mut self.cursors[index];
+            let rows = match page {
+                Ok(rows) => rows,
+                Err(error) => {
+                    cursor.page.push_back((cursor.after_lsn, Err(error)));
+                    cursor.done = true;
+                    continue;
+                }
+            };
+            cursor.done = rows.len() < STREAM_PAGE_ROWS as usize;
+            for row in &rows {
+                let decoded =
+                    decode_stream_lsn(row, cursor.after_lsn, "relationship").and_then(|lsn| {
+                        row.first()
+                            .ok_or_else(|| StorageError::CorruptMetadata {
+                                key: "stream_cursor",
+                                detail: "relationship stream row is empty".into(),
+                            })
+                            .and_then(relationship_from_value)
+                            .map(|relationship| (lsn, relationship))
+                    });
+                match decoded {
+                    Ok((lsn, relationship)) => {
+                        cursor.after_lsn = lsn;
+                        cursor.page.push_back((lsn, Ok(relationship)));
+                    }
+                    Err(error) => {
+                        cursor.page.clear();
+                        cursor.page.push_back((cursor.after_lsn, Err(error)));
+                        cursor.done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(self.cursors.iter().any(|cursor| !cursor.page.is_empty()))
+    }
+
+    /// The loaded row with the smallest LSN across every type.
+    fn next(&mut self) -> Option<Result<Relationship, StorageError>> {
+        let index = self
+            .cursors
+            .iter()
+            .enumerate()
+            .filter(|(_, cursor)| cursor.page.front().is_some())
+            .min_by_key(|(_, cursor)| {
+                let (lsn, row) = cursor.page.front().expect("a loaded row");
+                (*lsn, row.as_ref().ok().map(|relationship| relationship.id))
+            })
+            .map(|(index, _)| index)?;
+        self.cursors[index].page.pop_front().map(|(_, row)| row)
+    }
+}
+
 fn decode_stream_lsn(
     row: &[FalkorValue],
     previous: u64,
@@ -590,6 +716,7 @@ impl FalkorStorage {
             org_id: cfg.org_id.clone(),
             ontology,
             recognized: Vec::new(),
+            indexed_relationship_types: std::sync::Mutex::new(std::collections::HashSet::new()),
             lsn_key: format!("exocortex:{}:lsn", cfg.org_id),
             channel: format!("exocortex:{}:inv", cfg.org_id),
             publication_claim_seq: AtomicU64::new(0),
@@ -648,6 +775,7 @@ impl FalkorStorage {
         this.ensure_dreams_cycle_success_index().await?;
         this.ensure_relationship_assertion_id_index().await?;
         this.ensure_governed_import_key_index().await?;
+        this.ensure_relationship_lsn_indexes().await?;
         this.reclaim_orphan_journal_fragments().await?;
         Ok(this)
     }
@@ -1021,10 +1149,17 @@ impl FalkorStorage {
     /// Create one connect-time index. A restarted node finds the index it
     /// created last time, which FalkorDB reports as "already indexed".
     async fn ensure_index(&self, template_id: &str) -> Result<(), StorageError> {
-        match self
-            .run_template(template_id, &serde_json::json!({}), false)
+        self.ensure_index_with(template_id, &serde_json::json!({}))
             .await
-        {
+    }
+
+    /// The same for a template whose text carries a substituted type name.
+    async fn ensure_index_with(
+        &self,
+        template_id: &str,
+        params: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        match self.run_template(template_id, params, false).await {
             Ok(_) => Ok(()),
             Err(StorageError::Backend(detail))
                 if detail.contains("already indexed") || detail.contains("already exists") =>
@@ -1078,6 +1213,79 @@ impl FalkorStorage {
     /// is a full label scan over the org.
     async fn ensure_memory_type_id_index(&self) -> Result<(), StorageError> {
         self.ensure_index("create_memory_type_id_index").await
+    }
+
+    /// D88: the relationship stream pages through an index on each type's
+    /// LSN. Every type the graph holds gets one at connect; a type first
+    /// seen later gets its index when the stream meets it.
+    async fn ensure_relationship_lsn_indexes(&self) -> Result<(), StorageError> {
+        for relationship_type in self.relationship_types().await? {
+            self.ensure_relationship_lsn_index(&relationship_type)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn relationship_types(&self) -> Result<Vec<String>, StorageError> {
+        let rows = self
+            .run_template("relationship_types", &serde_json::json!({}), true)
+            .await?;
+        rows.iter()
+            .map(|row| match row.first() {
+                Some(FalkorValue::String(name)) => Ok(name.clone()),
+                other => Err(StorageError::CorruptMetadata {
+                    key: "relationship_types",
+                    detail: format!("a relationship type name that is not a string: {other:?}"),
+                }),
+            })
+            .collect()
+    }
+
+    async fn ensure_relationship_lsn_index(
+        &self,
+        relationship_type: &str,
+    ) -> Result<(), StorageError> {
+        plain_identifier(relationship_type)?;
+        if self
+            .indexed_relationship_types
+            .lock()
+            .unwrap()
+            .contains(relationship_type)
+        {
+            return Ok(());
+        }
+        self.ensure_index_with(
+            "create_relationship_lsn_index",
+            &serde_json::json!({ "rel_type": relationship_type }),
+        )
+        .await?;
+        self.indexed_relationship_types
+            .lock()
+            .unwrap()
+            .insert(relationship_type.to_string());
+        Ok(())
+    }
+
+    /// D88: one page of one relationship type's stream, through that
+    /// type's LSN index.
+    async fn relationship_page(
+        &self,
+        relationship_type: &str,
+        after_lsn: u64,
+    ) -> Result<Vec<Vec<FalkorValue>>, StorageError> {
+        #[cfg(feature = "integration")]
+        self.stream_relationship_pages
+            .fetch_add(1, Ordering::Relaxed);
+        self.run_template(
+            "stream_relationships_page",
+            &serde_json::json!({
+                "after_lsn": after_lsn,
+                "limit": STREAM_PAGE_ROWS,
+                "rel_type": relationship_type,
+            }),
+            true,
+        )
+        .await
     }
 
     /// Adopt only the unambiguous pre-v1 shape: a current row whose exact LSN
@@ -1312,6 +1520,10 @@ impl FalkorStorage {
                 text
             }
         };
+        if let Some(relationship_type) = q.params.get("rel_type").and_then(|v| v.as_str()) {
+            // D88: one relationship type name goes into a typed pattern.
+            cypher_text = cypher_text.replace("__REL_TYPE__", plain_identifier(relationship_type)?);
+        }
         let ordered_lsn = if t.read_only
             || template_id.starts_with("integration_")
             || matches!(
@@ -4204,64 +4416,18 @@ impl Storage for FalkorStorage {
     }
 
     async fn stream_all_relationships(&self) -> BoxStream<'_, Result<Relationship, StorageError>> {
+        // D88: typed pages behind each type's LSN index, merged by LSN.
         let stream = futures::stream::unfold(
-            (self, 0_u64, true, std::collections::VecDeque::new(), false),
-            |(storage, mut cursor, mut first_page, mut buffered, mut done)| async move {
+            TypedRelationshipStream::new(self),
+            |mut state: TypedRelationshipStream<'_>| async move {
                 loop {
-                    if let Some(item) = buffered.pop_front() {
-                        return Some((item, (storage, cursor, first_page, buffered, done)));
+                    if let Some(row) = state.next() {
+                        return Some((row, state));
                     }
-                    if done {
-                        return None;
-                    }
-                    let params = serde_json::json!({
-                        "after_lsn": cursor, "first_page": first_page, "limit": 500_u32
-                    });
-                    #[cfg(feature = "integration")]
-                    storage
-                        .stream_relationship_pages
-                        .fetch_add(1, Ordering::Relaxed);
-                    let rows = match storage
-                        .run_template("stream_relationships", &params, true)
-                        .await
-                    {
-                        Ok(rows) => rows,
-                        Err(error) => {
-                            done = true;
-                            buffered.push_back(Err(error));
-                            continue;
-                        }
-                    };
-                    if rows.is_empty() {
-                        done = true;
-                        continue;
-                    }
-                    let mut decoded = std::collections::VecDeque::new();
-                    let mut page_cursor = cursor;
-                    for row in &rows {
-                        let result = (|| {
-                            page_cursor = decode_stream_lsn(row, page_cursor, "relationship")?;
-                            let value =
-                                row.first().ok_or_else(|| StorageError::CorruptMetadata {
-                                    key: "stream_cursor",
-                                    detail: "relationship stream row is empty".into(),
-                                })?;
-                            relationship_from_value(value)
-                        })();
-                        match result {
-                            Ok(relationship) => decoded.push_back(Ok(relationship)),
-                            Err(error) => {
-                                done = true;
-                                buffered.clear();
-                                buffered.push_back(Err(error));
-                                break;
-                            }
-                        }
-                    }
-                    if !done {
-                        cursor = page_cursor;
-                        first_page = false;
-                        buffered = decoded;
+                    match state.load().await {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(error) => return Some((Err(error), state)),
                     }
                 }
             },
@@ -4902,6 +5068,12 @@ impl FalkorStorage {
             self.stream_memory_pages.swap(0, Ordering::Relaxed),
             self.stream_relationship_pages.swap(0, Ordering::Relaxed),
         )
+    }
+    /// The relationship types the graph holds (D88).
+    #[doc(hidden)]
+    #[cfg(feature = "integration")]
+    pub async fn relationship_types_for_testing(&self) -> Result<Vec<String>, StorageError> {
+        self.relationship_types().await
     }
     /// Reset and return the pages fetched by the region reads (D91).
     #[doc(hidden)]

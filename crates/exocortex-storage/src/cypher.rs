@@ -1492,17 +1492,42 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // D88: the relationship stream is read one type at a time through an
+    // index on that type's LSN. The untyped page scanned and sorted every
+    // edge of the graph on each page, whatever the cursor; a typed page
+    // seeks. `__REL_TYPE__` takes one relationship type name that is a
+    // plain identifier. The predicate still lets a non-positive LSN through
+    // at the head of a type's first page, where the cursor check refuses
+    // it; the index answers both ranges. Entity/MENTIONS edges carry no
+    // content and no LSN and never match.
     reg!(Template {
-        id: "stream_relationships",
+        id: "stream_relationships_page",
         read_only: true,
-        required_params: &["after_lsn", "first_page", "limit"],
-        // Untyped match: edges carry per-kind types (R-T2); the lsn
-        // predicate excludes entity/MENTIONS edges, which have no LSN.
+        required_params: &["after_lsn", "limit"],
         cypher: r#"
-            MATCH ()-[r]->()
+            MATCH ()-[r:__REL_TYPE__]->()
             WHERE r.props_json IS NOT NULL
-              AND ($first_page = true OR r.lsn > $after_lsn)
+              AND (r.lsn <= 0 OR r.lsn > $after_lsn)
             RETURN r, r.lsn AS row_lsn ORDER BY r.lsn ASC LIMIT $limit
+        "#,
+    });
+
+    reg!(Template {
+        id: "relationship_types",
+        read_only: true,
+        required_params: &[],
+        cypher: r#"
+            CALL DB.RELATIONSHIPTYPES() YIELD relationshipType
+            RETURN relationshipType ORDER BY relationshipType
+        "#,
+    });
+
+    reg!(Template {
+        id: "create_relationship_lsn_index",
+        read_only: false,
+        required_params: &[],
+        cypher: r#"
+            CREATE INDEX FOR ()-[r:__REL_TYPE__]->() ON (r.lsn)
         "#,
     });
 
@@ -2367,6 +2392,29 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         cypher: r#"
             MATCH (fragment:_CycleJournalFragment {lease_key: $lease_key})
             RETURN count(fragment)
+        "#,
+    });
+
+    #[cfg(feature = "integration")]
+    reg!(Template {
+        id: "integration_untyped_relationship_rows",
+        read_only: true,
+        required_params: &[],
+        cypher: r#"
+            MATCH ()-[r]->()
+            WHERE r.props_json IS NOT NULL AND r.lsn IS NOT NULL
+            RETURN r, r.lsn AS row_lsn ORDER BY r.lsn ASC LIMIT 200000
+        "#,
+    });
+
+    #[cfg(feature = "integration")]
+    reg!(Template {
+        id: "integration_relationship_indexes",
+        read_only: true,
+        required_params: &[],
+        cypher: r#"
+            CALL DB.INDEXES() YIELD label, properties, types, entitytype
+            RETURN label, properties, types, entitytype
         "#,
     });
 
