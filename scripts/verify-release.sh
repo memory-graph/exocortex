@@ -27,13 +27,9 @@ fi
 # never-before-seen binary, time its first exec, and refuse to start
 # when it exceeds the bound. EXOCORTEX_SKIP_SPAWN_CANARY=1 opts out
 # (CI's linux runners never take this branch).
-# REL12: the canary runs before every phase, not only before the first.
-# On 2026-12-14 one passed in 1 s at the start, three build phases then
-# produced a few hundred fresh binaries, and the test phase's first execs
-# waited 7.5 minutes each behind the assessment queue for ten hours with
-# nothing in the log to say so. EXOCORTEX_FORCE_SPAWN_CANARY=1 runs it on
-# any platform (the fixture in scripts/tests); the summary names the phase
-# a run stopped in.
+# REL12: the canary runs before every phase, not only before first.
+# EXOCORTEX_FORCE_SPAWN_CANARY=1 runs it on any platform (the fixture in
+# scripts/tests); the summary names the phase a run stopped in.
 _matrix_current="startup"
 spawn_canary() {
   local label="$1"
@@ -66,7 +62,7 @@ spawn_canary() {
         "$(( ${SECONDS:-0} - _canary_t0 ))" "$label" >&2
     else
       kill -9 "$_canary_pid" 2>/dev/null || true
-      echo "[matrix] spawn canary FAILED before $label: a fresh binary's first exec exceeded ${_canary_max}s — the macOS process-assessment queue is degraded (REL6, REL12). Reboot the machine, or publish with PUBLISH_VERIFY=ci (REL5)." >&2
+      echo "[matrix] spawn canary FAILED before $label: a fresh binary's first exec exceeded ${_canary_max}s; the macOS process-assessment queue is degraded (REL6, REL12). Reboot the machine, or publish with PUBLISH_VERIFY=ci (REL5)." >&2
       rm -f "$_canary_src" "$_canary_bin"
       exit 1
     fi
@@ -78,9 +74,9 @@ _MATRIX_START=${SECONDS:-0}
 _matrix_total_before=$_MATRIX_START
 phase() {
   local name="$1"; shift
-  local t0=${SECONDS:-0}
   _matrix_current="$name"
   spawn_canary "$name"
+  local t0=${SECONDS:-0}
   "$@"
   local rc=$?
   printf '[matrix] %4ds  %s\n' "$(( ${SECONDS:-0} - t0 ))" "$name" >&2
@@ -151,7 +147,7 @@ phase "rel1-compile-sweep" cargo test -p exocortex-adapter-github -p exocortex-a
   --features exocortex-adapter-github/integration,exocortex-adapter-linear/integration,exocortex-adapter-postgres/integration,exocortex-storage/integration,exocortex-dreams/integration,exocortex-cluster/integration \
   --no-run
 if [ -n "${POSTGRES_URL:-}" ]; then
-  cargo test -p exocortex-adapter-postgres --features integration --test cdc_live -- --nocapture
+  phase "live:postgres-cdc" cargo test -p exocortex-adapter-postgres --features integration --test cdc_live -- --nocapture
 else
   echo "live Postgres CDC suite UNEXECUTED (POSTGRES_URL unset)"
 fi
@@ -160,12 +156,12 @@ fi
 # shell level like the Postgres leg so a green run never implies live
 # coverage it did not execute.
 if [ -n "${GITHUB_TOKEN:-}" ]; then
-  cargo test -p exocortex-adapter-github --features integration --test github_live -- --nocapture
+  phase "live:github-adapter" cargo test -p exocortex-adapter-github --features integration --test github_live -- --nocapture
 else
   echo "live GitHub adapter suite UNEXECUTED (GITHUB_TOKEN unset)"
 fi
 if [ -n "${LINEAR_API_KEY:-}" ]; then
-  cargo test -p exocortex-adapter-linear --features integration --test linear_live -- --nocapture
+  phase "live:linear-adapter" cargo test -p exocortex-adapter-linear --features integration --test linear_live -- --nocapture
 else
   echo "live Linear adapter suite UNEXECUTED (LINEAR_API_KEY unset)"
 fi
@@ -176,8 +172,9 @@ fi
 # pattern.
 RUNTIME_DIR="${EXOCORTEX_STANDALONE_RUNTIME:-"${CARGO_HOME:-$HOME/.cargo}/share/exocortex/standalone"}"
 if [ -x "$RUNTIME_DIR/redis-server" ] && [ -f "$RUNTIME_DIR/falkordb.so" ]; then
-  EXOCORTEX_REDIS_SERVER="$RUNTIME_DIR/redis-server" \
-  EXOCORTEX_FALKORDB_MODULE="$RUNTIME_DIR/falkordb.so" \
+  phase "live:standalone-attach" env \
+    EXOCORTEX_REDIS_SERVER="$RUNTIME_DIR/redis-server" \
+    EXOCORTEX_FALKORDB_MODULE="$RUNTIME_DIR/falkordb.so" \
     cargo test -p exocortex-client --test standalone_wrapper
 else
   echo "live standalone attach suite UNEXECUTED (no bundled runtime at $RUNTIME_DIR)"
