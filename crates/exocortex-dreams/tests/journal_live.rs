@@ -198,6 +198,22 @@ fn lease_key() -> LeaseKey {
     }
 }
 
+/// The first `count` ordered pairs among `rows`; a row never pairs with itself.
+fn first_pairs(rows: &[Memory], count: usize) -> Vec<(MemoryId, MemoryId)> {
+    let mut pairs = Vec::with_capacity(count);
+    'pairs: for from in rows {
+        for to in rows {
+            if from.id != to.id {
+                pairs.push((from.id, to.id));
+                if pairs.len() == count {
+                    break 'pairs;
+                }
+            }
+        }
+    }
+    pairs
+}
+
 async fn journal_fragments(storage: &FalkorStorage, key: &LeaseKey) -> i64 {
     let rows = storage
         .query_cypher(&CypherQuery {
@@ -253,17 +269,10 @@ async fn a_settled_cycle_leaves_no_journal_fragments() {
     let members: Vec<Memory> = (0..MEMBERS)
         .map(|index| memory(index, unit(index)))
         .collect();
-    let mut edges = Vec::with_capacity(EDGES);
-    'pairs: for from in &members {
-        for to in &members {
-            if from.id != to.id {
-                edges.push(relationship(from.id, to.id, kind));
-                if edges.len() == EDGES {
-                    break 'pairs;
-                }
-            }
-        }
-    }
+    let edges: Vec<_> = first_pairs(&members, EDGES)
+        .into_iter()
+        .map(|(from, to)| relationship(from, to, kind))
+        .collect();
     for chunk in members.chunks(25) {
         storage.upsert_batch(chunk, &[]).await.unwrap();
     }
@@ -297,6 +306,14 @@ async fn a_settled_cycle_leaves_no_journal_fragments() {
     );
 }
 
+/// Unset, unparsable, not positive or not finite means one (D90).
+fn timing_multiplier_from(value: Option<&str>) -> f64 {
+    value
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|multiplier| *multiplier > 0.0 && f64::is_finite(*multiplier))
+        .unwrap_or(1.0)
+}
+
 /// Two places set, so any two members share at most one place (cosine
 /// 0.5): a cycle strengthens their edges instead of merging near-duplicates.
 fn two_place(index: usize) -> Vec<f32> {
@@ -304,6 +321,88 @@ fn two_place(index: usize) -> Vec<f32> {
     vector[(index / 16) % 16] = 1.0;
     vector[32 + (index % 16)] = 1.0;
     vector
+}
+
+/// Puts back the two slowlog settings a measurement changes when it drops,
+/// so a failed assertion does not leave them behind on the store.
+struct SlowlogSettings {
+    conn: redis::aio::ConnectionManager,
+    threshold: Option<i64>,
+    max_len: Option<i64>,
+}
+
+impl SlowlogSettings {
+    async fn capture(conn: redis::aio::ConnectionManager) -> Self {
+        let read = |setting: &'static str| {
+            let mut conn = conn.clone();
+            async move {
+                let reply: redis::Value = redis::cmd("CONFIG")
+                    .arg("GET")
+                    .arg(setting)
+                    .query_async(&mut conn)
+                    .await
+                    .expect("read a slowlog setting");
+                match reply {
+                    redis::Value::Array(values) => values.last().and_then(|value| match value {
+                        redis::Value::BulkString(text) => {
+                            String::from_utf8_lossy(text).parse::<i64>().ok()
+                        }
+                        redis::Value::Int(number) => Some(*number),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+            }
+        };
+        Self {
+            threshold: read("slowlog-log-slower-than").await,
+            max_len: read("slowlog-max-len").await,
+            conn,
+        }
+    }
+}
+
+impl SlowlogSettings {
+    /// Put the settings back now; the drop guard covers a panic before this.
+    async fn restore(&mut self, conn: &mut redis::aio::ConnectionManager) {
+        for (setting, value) in [
+            ("slowlog-log-slower-than", self.threshold.take()),
+            ("slowlog-max-len", self.max_len.take()),
+        ] {
+            if let Some(value) = value {
+                let _: Result<(), redis::RedisError> = redis::cmd("CONFIG")
+                    .arg("SET")
+                    .arg(setting)
+                    .arg(value)
+                    .query_async(conn)
+                    .await;
+            }
+        }
+    }
+}
+
+impl Drop for SlowlogSettings {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for (setting, value) in [
+            ("slowlog-log-slower-than", &self.threshold),
+            ("slowlog-max-len", &self.max_len),
+        ] {
+            if let Some(value) = *value {
+                let mut conn = self.conn.clone();
+                runtime.spawn(async move {
+                    let _: Result<(), redis::RedisError> = redis::cmd("CONFIG")
+                        .arg("SET")
+                        .arg(setting)
+                        .arg(value)
+                        .query_async(&mut conn)
+                        .await;
+                });
+            }
+        }
+    }
 }
 
 async fn record_queries_over(conn: &mut redis::aio::ConnectionManager, micros: i64) {
@@ -330,7 +429,7 @@ async fn slowest_graph_query_ms(
 ) -> (f64, String, usize) {
     let reply: redis::Value = redis::cmd("SLOWLOG")
         .arg("GET")
-        .arg(2000)
+        .arg(4096)
         .query_async(conn)
         .await
         .expect("read the slowlog");
@@ -380,24 +479,23 @@ async fn slowest_graph_query_ms(
 /// set. A piece journals only its own rows since R15-2, so no query of a
 /// cycle should scale with the rows it strengthens; the first one that does
 /// marks the step size at which a piece outlives the client's response
-/// ceiling. Opt-in (`EXOCORTEX_SIZE_SWEEP=5000,20000,50000`, the default when\n/// set to anything else): it seeds up to 50,000 edges.
+/// ceiling. Opt-in through `EXOCORTEX_SIZE_SWEEP=5000,20000,50000` (any list
+/// of sizes works; sizes under 1,000 are ignored); it seeds up to 50,000 edges.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cycles_slowest_query_does_not_grow_with_its_working_set() {
+async fn a_cycles_slowest_query_stays_under_the_client_ceiling_at_every_working_set_size() {
     let Ok(url) = std::env::var("FALKOR_URL") else {
         eprintln!("SKIP journal_live: FALKOR_URL is absent; live Falkor suite unexecuted");
         return;
     };
     if std::env::var("EXOCORTEX_SIZE_SWEEP").is_err() {
         eprintln!(
-            "SKIP a_cycles_slowest_query_does_not_grow_with_its_working_set: \
+            "SKIP a_cycles_slowest_query_stays_under_the_client_ceiling_at_every_working_set_size: \
              EXOCORTEX_SIZE_SWEEP is unset; the size sweep is opt-in"
         );
         return;
     }
-    let multiplier: f64 = std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1.0);
+    let multiplier =
+        timing_multiplier_from(std::env::var("EXOCORTEX_TIMING_MULTIPLIER").ok().as_deref());
     let onto = Arc::new(
         Ontology::from_packs(vec![
             exocortex_pack_dev_v1::pack_def(),
@@ -415,6 +513,14 @@ async fn a_cycles_slowest_query_does_not_grow_with_its_working_set() {
         project: "p".into(),
         memory_type: 3,
     };
+    let mut restore_slowlog = SlowlogSettings::capture(conn.clone()).await;
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("slowlog-max-len")
+        .arg(4096)
+        .query_async(&mut conn)
+        .await
+        .expect("room for a whole cycle on the slowlog");
     let kind = onto.kind_id("RelatedTo").unwrap();
     let mut sizes: Vec<usize> = std::env::var("EXOCORTEX_SIZE_SWEEP")
         .unwrap_or_default()
@@ -450,17 +556,10 @@ async fn a_cycles_slowest_query_does_not_grow_with_its_working_set() {
         let rows: Vec<Memory> = (0..members)
             .map(|index| memory(index, two_place(index)))
             .collect();
-        let mut relationships = Vec::with_capacity(edges);
-        'pairs: for from in &rows {
-            for to in &rows {
-                if from.id != to.id {
-                    relationships.push(relationship(from.id, to.id, kind));
-                    if relationships.len() == edges {
-                        break 'pairs;
-                    }
-                }
-            }
-        }
+        let relationships: Vec<_> = first_pairs(&rows, edges)
+            .into_iter()
+            .map(|(from, to)| relationship(from, to, kind))
+            .collect();
         for chunk in rows.chunks(25) {
             storage.upsert_batch(chunk, &[]).await.unwrap();
         }
@@ -498,6 +597,11 @@ async fn a_cycles_slowest_query_does_not_grow_with_its_working_set() {
                     result.strengthened.len() >= edges.min(1_000),
                     "a cycle large enough to commit in many pieces ran"
                 );
+                assert!(
+                    recorded < 4000,
+                    "the slowlog must hold a whole cycle ({recorded} of its 4096 entries \
+                     used): a query evicted before it was read would pass as cheap"
+                );
                 assert_eq!(
                     journal_fragments(&storage, &lease_key()).await,
                     0,
@@ -514,5 +618,6 @@ async fn a_cycles_slowest_query_does_not_grow_with_its_working_set() {
             ));
         }
     }
+    restore_slowlog.restore(&mut conn).await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

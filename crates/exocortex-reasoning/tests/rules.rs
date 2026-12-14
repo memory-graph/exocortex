@@ -6,6 +6,17 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use exocortex_kernel::{
+    EntityId, Memory, MemoryContext, MemoryId, Provenance, Relationship, RelationshipId,
+    Visibility, LSN,
+};
+use exocortex_pack_dev_v1::pack_def;
+use exocortex_reasoning::{
+    rules::{self, Edge, EntityFact, TagFact},
+    ExplainEngine, ReasoningEngine, ReasoningWork,
+};
+use exocortex_storage::{InMemoryStorage, Storage};
+
 /// D90: a wall-clock bound in this suite scales with
 /// `EXOCORTEX_TIMING_MULTIPLIER` (the bench gate's `SLO_MULTIPLIER`
 /// precedent), so a loaded machine can run the suite without hiding a
@@ -15,10 +26,14 @@ fn scaled(bound: std::time::Duration) -> std::time::Duration {
 }
 
 fn timing_multiplier() -> f64 {
-    std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|multiplier| *multiplier > 0.0)
+    timing_multiplier_from(std::env::var("EXOCORTEX_TIMING_MULTIPLIER").ok().as_deref())
+}
+
+/// Unset, unparsable, not positive or not finite means one.
+fn timing_multiplier_from(value: Option<&str>) -> f64 {
+    value
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|multiplier| *multiplier > 0.0 && f64::is_finite(*multiplier))
         .unwrap_or(1.0)
 }
 
@@ -37,17 +52,6 @@ fn load_averages() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-use exocortex_kernel::{
-    EntityId, Memory, MemoryContext, MemoryId, Provenance, Relationship, RelationshipId,
-    Visibility, LSN,
-};
-use exocortex_pack_dev_v1::pack_def;
-use exocortex_reasoning::{
-    rules::{self, Edge, EntityFact, TagFact},
-    ExplainEngine, ReasoningEngine, ReasoningWork,
-};
-use exocortex_storage::{InMemoryStorage, Storage};
-
 fn ontology() -> Arc<exocortex_kernel::Ontology> {
     Arc::new(exocortex_kernel::Ontology::from_packs(vec![pack_def()]).unwrap())
 }
@@ -63,7 +67,7 @@ async fn durable_submission_survives_worker_restart() {
 
     let replacement = tokio::spawn(engine.clone().run());
     let result = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
+        scaled(std::time::Duration::from_millis(100)),
         engine.process_durable_session_wrapup("restart-test".into(), vec![MemoryId::new_v7()]),
     )
     .await
@@ -1291,5 +1295,30 @@ impl metrics::Recorder for CounterRecorder {
 impl CounterRecorder {
     fn count(&self, name: &str) -> u64 {
         self.counts.lock().unwrap().get(name).copied().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parse is pure, so this sets no environment variable: another
+    /// test in this binary may be measuring a bound.
+    #[test]
+    fn the_timing_multiplier_is_one_unless_a_finite_positive_number_is_given() {
+        assert_eq!(timing_multiplier_from(None), 1.0, "unset");
+        assert_eq!(timing_multiplier_from(Some("2.5")), 2.5);
+        for refused in ["0", "-3", "inf", "NaN", "abc", ""] {
+            assert_eq!(
+                timing_multiplier_from(Some(refused)),
+                1.0,
+                "{refused:?} must fall back to one"
+            );
+        }
+        assert_eq!(
+            std::time::Duration::from_millis(200).mul_f64(timing_multiplier_from(Some("3"))),
+            std::time::Duration::from_millis(600),
+            "a bound scales by the multiplier"
+        );
     }
 }
