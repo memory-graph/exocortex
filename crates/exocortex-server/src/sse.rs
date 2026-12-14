@@ -750,7 +750,7 @@ async fn graph_reseed_envelope<S: Storage + 'static>(
     // is already live, so every later commit is buffered. Advancing this
     // frontier from rows observed during the two scans could otherwise discard
     // a buffered endpoint upsert while retaining its later relationship.
-    let frontier = cluster.storage.get_state_at(now).await?.backend_lsn;
+    let frontier = cluster.storage.backend_lsn_frontier().await?;
     graph_reseed_envelope_at(cluster, visibility, now, frontier).await
 }
 
@@ -1186,6 +1186,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(envelope.inv.unwrap().backend_lsn, captured, "a row observed after capture is replayed from the live subscription, never acknowledged by the snapshot frontier");
+    }
+
+    #[tokio::test]
+    async fn a_hydration_takes_its_frontier_without_the_state_counts() {
+        use super::graph_reseed_envelope;
+        // D88: the frontier came from get_state_at, whose two count scans
+        // cost 22 to 26 ms on a quiet store and passed the store client's
+        // response ceiling at every hydration on a loaded one.
+        let onto = Arc::new(
+            exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
+                .unwrap(),
+        );
+        let storage = Arc::new(InMemoryStorage::new(onto.clone()));
+        let cluster = ClusterNode::new(
+            storage.clone(),
+            "frontier-only".into(),
+            onto.fingerprint,
+            [13u8; 32],
+        );
+        graph_reseed_envelope(&cluster, None).await.unwrap();
+        assert_eq!(
+            storage.take_state_snapshot_reads(),
+            0,
+            "a hydration must not run the state counts"
+        );
+        let _ = storage.get_state_at(chrono::Utc::now()).await.unwrap();
+        assert_eq!(
+            storage.take_state_snapshot_reads(),
+            1,
+            "the counter does see a state snapshot"
+        );
     }
 
     #[tokio::test]

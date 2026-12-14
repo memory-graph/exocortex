@@ -151,9 +151,9 @@ async fn legacy_v1_pin_boots_migrates_and_reboots() {
     }
 }
 
-/// A legacy pin that does not match this build's v1-scheme
-/// recomputation refuses startup exactly as before, repeatedly —
-/// nothing rewrites the stored value to manufacture a boot.
+// A legacy pin that does not match this build's v1-scheme
+// recomputation refuses startup exactly as before, repeatedly;
+// nothing rewrites the stored value to manufacture a boot.
 itest!(mismatched_legacy_pin_refuses_without_rewrite, {
     let graph = format!("exocortex_fpm_{}", graph_suffix());
     let onto = ontology();

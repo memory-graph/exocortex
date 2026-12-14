@@ -1292,8 +1292,8 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
     // D91: a region is read a page at a time behind one cursor. One query
     // for a whole region outlived the store client's response ceiling while
     // decoding a reply of about ten thousand rows, although the store had
-    // answered in tens of milliseconds; the cursor is the id each read
-    // already sorts on, so the order a caller sees does not change.
+    // answered in tens of milliseconds; the cursor is the row id, and the
+    // adapter puts the rows back in the order each read promised before.
     reg!(Template {
         id: "memories_in_region",
         read_only: true,
@@ -1503,7 +1503,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
     reg!(Template {
         id: "stream_relationships_page",
         read_only: true,
-        required_params: &["after_lsn", "limit"],
+        required_params: &["after_lsn", "limit", "rel_type"],
         cypher: r#"
             MATCH ()-[r:__REL_TYPE__]->()
             WHERE r.props_json IS NOT NULL
@@ -1528,6 +1528,20 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         required_params: &[],
         cypher: r#"
             CREATE INDEX FOR ()-[r:__REL_TYPE__]->() ON (r.lsn)
+        "#,
+    });
+
+    // D88: which relationship types already hold that index, so a restart
+    // creates none of them again.
+    reg!(Template {
+        id: "relationship_types_with_lsn_index",
+        read_only: true,
+        required_params: &[],
+        cypher: r#"
+            CALL DB.INDEXES() YIELD label, properties, entitytype
+            WITH label, properties, entitytype
+            WHERE entitytype = 'RELATIONSHIP' AND 'lsn' IN properties
+            RETURN label
         "#,
     });
 
@@ -2402,19 +2416,8 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         required_params: &[],
         cypher: r#"
             MATCH ()-[r]->()
-            WHERE r.props_json IS NOT NULL AND r.lsn IS NOT NULL
+            WHERE r.props_json IS NOT NULL
             RETURN r, r.lsn AS row_lsn ORDER BY r.lsn ASC LIMIT 200000
-        "#,
-    });
-
-    #[cfg(feature = "integration")]
-    reg!(Template {
-        id: "integration_relationship_indexes",
-        read_only: true,
-        required_params: &[],
-        cypher: r#"
-            CALL DB.INDEXES() YIELD label, properties, types, entitytype
-            RETURN label, properties, types, entitytype
         "#,
     });
 

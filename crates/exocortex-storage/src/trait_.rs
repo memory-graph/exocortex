@@ -638,6 +638,13 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Count summary of the graph state valid at `t` (CR-4).
     async fn get_state_at(&self, t: DateTime<Utc>) -> crate::Result<GraphSnapshot>;
+
+    /// The highest LSN the store has assigned: the frontier a reader
+    /// captures before a scan. Defaults to the state snapshot; the Falkor
+    /// adapter answers it without the snapshot's two count scans (D88).
+    async fn backend_lsn_frontier(&self) -> crate::Result<u64> {
+        Ok(self.get_state_at(Utc::now()).await?.backend_lsn)
+    }
     /// Bi-temporal point read: the memory row valid at `at`.
     async fn valid_at(&self, id: &MemoryId, at: DateTime<Utc>) -> crate::Result<Option<Memory>>;
 

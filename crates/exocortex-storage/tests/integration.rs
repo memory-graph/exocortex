@@ -26,36 +26,10 @@ use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-/// D90: a wall-clock bound in this suite scales with
-/// `EXOCORTEX_TIMING_MULTIPLIER` (the bench gate's `SLO_MULTIPLIER`
-/// precedent), so a loaded machine can run the suite without hiding a
-/// regression; a failure reports the load it ran under.
-fn scaled(bound: StdDuration) -> StdDuration {
-    bound.mul_f64(timing_multiplier())
-}
+#[path = "common/wall_clock.rs"]
+mod wall_clock;
 
-fn timing_multiplier() -> f64 {
-    std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|multiplier| *multiplier > 0.0)
-        .unwrap_or(1.0)
-}
-
-/// D90: the machine's load averages, for a failure message.
-fn load_averages() -> String {
-    std::process::Command::new("uptime")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            let text = String::from_utf8_lossy(&output.stdout).to_string();
-            text.split("load average")
-                .nth(1)
-                .map(|tail| tail.trim_start_matches(['s', ':']).trim().to_string())
-        })
-        .unwrap_or_else(|| "unknown".into())
-}
+use wall_clock::{load_averages, scaled, timing_multiplier};
 
 fn ontology() -> Arc<exocortex_kernel::Ontology> {
     Arc::new(exocortex_kernel::Ontology::from_packs(vec![pack_def()]).unwrap())
@@ -211,6 +185,22 @@ async fn stale_visibility_promotion_cannot_narrow_live_current_row() {
         second.audit_range("test-org", 0, 10).await.unwrap().len(),
         1
     );
+}
+
+/// The first `count` ordered pairs among `rows`; a row never pairs with itself.
+fn first_pairs(rows: &[Memory], count: usize) -> Vec<(MemoryId, MemoryId)> {
+    let mut pairs = Vec::with_capacity(count);
+    'pairs: for from in rows {
+        for to in rows {
+            if from.id != to.id {
+                pairs.push((from.id, to.id));
+                if pairs.len() == count {
+                    break 'pairs;
+                }
+            }
+        }
+    }
+    pairs
 }
 
 fn rel(from: MemoryId, to: MemoryId, kind: u32) -> Relationship {
@@ -1266,7 +1256,7 @@ itest!(
             .upsert_batch_once("reasoning:publish-repair", &[], &[])
             .await
             .unwrap());
-        tokio::time::timeout(StdDuration::from_secs(2), async {
+        tokio::time::timeout(scaled(StdDuration::from_secs(2)), async {
             loop {
                 if matches!(feed.next().await, Some(Ok(Invalidation::RelationshipUpserted { id, .. })) if id == repair_edge.id) {
                     break;
@@ -1274,7 +1264,9 @@ itest!(
             }
         })
         .await
-        .expect("marker replay republishes the committed relationship invalidation");
+        .unwrap_or_else(|elapsed| {
+            panic!("marker replay republishes the committed relationship invalidation: {elapsed:?}; load averages {}", load_averages())
+        });
         let retained_payloads = restarted
             .query_cypher(&CypherQuery {
                 template_id: "integration_idempotent_publication_payload_count",
@@ -2669,7 +2661,7 @@ itest!(discovery_publish_is_durable_ordered_and_idempotent_live, {
     };
 
     storage.store_discovery(&record).await.unwrap();
-    let event_lsn = tokio::time::timeout(StdDuration::from_secs(2), async {
+    let event_lsn = tokio::time::timeout(scaled(StdDuration::from_secs(2)), async {
         loop {
             match feed
                 .next()
@@ -2689,7 +2681,12 @@ itest!(discovery_publish_is_durable_ordered_and_idempotent_live, {
         }
     })
     .await
-    .expect("new discovery publishes");
+    .unwrap_or_else(|elapsed| {
+        panic!(
+            "new discovery publishes: {elapsed:?}; load averages {}",
+            load_averages()
+        )
+    });
     assert_eq!(
         storage.get_discovery(&record.discovery_id).await.unwrap(),
         Some(record.clone()),
@@ -2708,7 +2705,7 @@ itest!(discovery_publish_is_durable_ordered_and_idempotent_live, {
 
     storage.store_discovery(&record).await.unwrap();
     assert!(
-        tokio::time::timeout(StdDuration::from_millis(100), async {
+        tokio::time::timeout(scaled(StdDuration::from_millis(100)), async {
             loop {
                 if matches!(
                     feed.next().await,
@@ -2780,7 +2777,7 @@ itest!(discovery_outbox_retries_after_live_publication_failure, {
     .await
     .unwrap();
     let mut feed = recovery.subscribe_invalidations(&region).await.unwrap();
-    let published = tokio::time::timeout(StdDuration::from_secs(2), async {
+    let published = tokio::time::timeout(scaled(StdDuration::from_secs(2)), async {
         loop {
             if let Some(Ok(Invalidation::DiscoveryAvailable {
                 record: observed,
@@ -2794,7 +2791,12 @@ itest!(discovery_outbox_retries_after_live_publication_failure, {
         }
     })
     .await
-    .expect("durable pending event is retried");
+    .unwrap_or_else(|elapsed| {
+        panic!(
+            "durable pending event is retried: {elapsed:?}; load averages {}",
+            load_averages()
+        )
+    });
     let persisted = storage
         .query_cypher(&CypherQuery {
             template_id: "integration_get_discovery_lsn",
@@ -2872,17 +2874,10 @@ itest!(region_reads_come_in_pages_and_keep_their_limit_live, {
     for chunk in rows.chunks(21) {
         s.upsert_batch(chunk, &[]).await.unwrap();
     }
-    let mut edges = Vec::with_capacity(EDGES);
-    'pairs: for from in &rows {
-        for to in &rows {
-            if from.id != to.id {
-                edges.push(rel(from.id, to.id, 1));
-                if edges.len() == EDGES {
-                    break 'pairs;
-                }
-            }
-        }
-    }
+    let edges: Vec<_> = first_pairs(&rows, EDGES)
+        .into_iter()
+        .map(|(from, to)| rel(from, to, 1))
+        .collect();
     for chunk in edges.chunks(64) {
         s.upsert_batch(&[], chunk).await.unwrap();
     }
@@ -3408,7 +3403,7 @@ itest!(invalidation_end_to_end, {
     let m = mem("invalidated", 1, Visibility::Org);
     publisher.upsert_memory(&m).await.expect("upsert");
 
-    let deadline = std::time::Instant::now() + StdDuration::from_secs(5);
+    let deadline = std::time::Instant::now() + scaled(StdDuration::from_secs(5));
     let mut got = None;
     while std::time::Instant::now() < deadline {
         match tokio::time::timeout(StdDuration::from_millis(500), stream.next()).await {
@@ -3421,7 +3416,9 @@ itest!(invalidation_end_to_end, {
             Err(_) => continue,
         }
     }
-    match got.expect("invalidation observed") {
+    let observed =
+        got.unwrap_or_else(|| panic!("invalidation observed; load averages {}", load_averages()));
+    match observed {
         Invalidation::MemoryUpserted { id, lsn } => {
             assert_eq!(id, m.id);
             assert!(lsn > 0);
@@ -3483,9 +3480,14 @@ itest!(batch_invalidation_publish_uses_one_redis_round_trip, {
             }
         }
     };
-    tokio::time::timeout(StdDuration::from_secs(5), receive)
+    tokio::time::timeout(scaled(StdDuration::from_secs(5)), receive)
         .await
-        .expect("every pipelined compatibility frame is delivered");
+        .unwrap_or_else(|elapsed| {
+            panic!(
+                "every pipelined compatibility frame is delivered: {elapsed:?}; load averages {}",
+                load_averages()
+            )
+        });
     assert_eq!(observed, expected);
 });
 
@@ -3523,14 +3525,52 @@ itest!(bulk_streams_fetch_pages_only_when_consumed, {
         "dropping an early memory consumer must not fetch the terminal page"
     );
 
-    let types = s.relationship_types_for_testing().await.unwrap().len() as u64;
+    // Two relationship types (a kind and its inverse), each with more rows
+    // than one page holds: the first row must cost one page per type, and
+    // no type's later page may be fetched while a first page still has rows.
+    let wide: Vec<Memory> = (0..32)
+        .map(|index| mem(&format!("lazy-wide-{index}"), 3, Visibility::Org))
+        .collect();
+    for chunk in wide.chunks(21) {
+        s.upsert_batch(chunk, &[]).await.unwrap();
+    }
+    let pairs: Vec<_> = first_pairs(&wide, 501)
+        .into_iter()
+        .map(|(from, to)| rel(from, to, 1))
+        .collect();
+    for chunk in pairs.chunks(64) {
+        s.upsert_batch(&[], chunk).await.unwrap();
+    }
+
+    s.take_stream_page_counts();
     let mut relationships = s.stream_all_relationships().await;
     relationships.next().await.unwrap().unwrap();
     drop(relationships);
     assert_eq!(
         s.take_stream_page_counts(),
-        (0, types),
-        "dropping an early relationship consumer fetches one page per type and no terminal page"
+        (0, 2),
+        "one row costs the first page of each type and nothing else"
+    );
+
+    let mut relationships = s.stream_all_relationships().await;
+    let mut served = 0;
+    while let Some(row) = relationships.next().await {
+        row.expect("row");
+        served += 1;
+        if served == 1_000 {
+            assert_eq!(
+                s.take_stream_page_counts(),
+                (0, 2),
+                "no later page is fetched while a first page still has rows"
+            );
+        }
+    }
+    // With the two rows of the memory half above: 1,002 here, 1,004 in all.
+    assert_eq!(served, 1_004);
+    assert_eq!(
+        s.take_stream_page_counts(),
+        (0, 2),
+        "then each type's last page, once its first is consumed"
     );
 });
 
@@ -3549,17 +3589,7 @@ itest!(
         for chunk in rows.chunks(21) {
             s.upsert_batch(chunk, &[]).await.unwrap();
         }
-        let mut wide = Vec::with_capacity(WIDE);
-        'pairs: for from in &rows {
-            for to in &rows {
-                if from.id != to.id {
-                    wide.push((from.id, to.id));
-                    if wide.len() == WIDE {
-                        break 'pairs;
-                    }
-                }
-            }
-        }
+        let wide = first_pairs(&rows, WIDE);
         let narrow = [rows[0].id, rows[1].id];
         for (index, chunk) in wide.chunks(64).enumerate() {
             let relationships: Vec<_> = chunk
@@ -3587,24 +3617,12 @@ itest!(
         while let Some(row) = stream.next().await {
             streamed.push(row.expect("every row decodes"));
         }
-        let indexes = s
-            .query_cypher(&CypherQuery {
-                template_id: "integration_relationship_indexes",
-                params: serde_json::json!({}),
-                read_only: true,
-                deadline: Utc::now() + Duration::seconds(5),
-            })
-            .await
-            .unwrap();
+        let listed = indexed_labels(&s).await;
         for name in expected_types {
-            let indexed = indexes.rows.iter().any(|row| {
-                row[0].as_str() == Some(name)
-                    && row[3].as_str() == Some("RELATIONSHIP")
-                    && row[1].as_array().is_some_and(|properties| {
-                        properties.iter().any(|property| property == "lsn")
-                    })
-            });
-            assert!(indexed, "{name} carries an index on its LSN");
+            assert!(
+                listed.contains(&serde_json::json!([name, ["lsn"]])),
+                "{name} carries an index on its LSN: {listed:?}"
+            );
         }
 
         let types = s.relationship_types_for_testing().await.unwrap();
@@ -3670,6 +3688,18 @@ itest!(
                 .is_err_and(|error| error.to_string().contains("not a plain identifier")),
             "a type name is only ever an identifier, got {refused:?}"
         );
+        let without_a_type = s
+            .query_cypher(&CypherQuery {
+                template_id: "stream_relationships_page",
+                params: serde_json::json!({ "after_lsn": 0, "limit": 5 }),
+                read_only: true,
+                deadline: Utc::now() + Duration::seconds(5),
+            })
+            .await;
+        assert!(
+            without_a_type.is_err(),
+            "a page template is unusable without a type name, got {without_a_type:?}"
+        );
     }
 );
 
@@ -3680,12 +3710,21 @@ itest!(
         let from = mem("cursor-from", 3, Visibility::Org);
         let to = mem("cursor-to", 3, Visibility::Org);
         let relationship = rel(from.id, to.id, exocortex_kernel::kinds::FIXES.0);
+        // Same kind, so both rows share one type's page; this one keeps its LSN.
+        let earlier = rel(to.id, from.id, exocortex_kernel::kinds::FIXES.0);
         s.upsert_batch(
             &[from.clone(), to.clone()],
-            std::slice::from_ref(&relationship),
+            &[earlier.clone(), relationship.clone()],
         )
         .await
         .unwrap();
+        let first_lsn = s
+            .get_relationships(&[earlier.id])
+            .await
+            .expect("read back")
+            .remove(0)
+            .lsn
+            .value;
         for (template_id, params) in [
             (
                 "integration_corrupt_memory_stream_lsn",
@@ -3697,7 +3736,7 @@ itest!(
             ),
             (
                 "integration_corrupt_relationship_stream_lsn",
-                serde_json::json!({ "rel_id": id_hex(&relationship.id.0), "lsn": -1 }),
+                serde_json::json!({ "rel_id": id_hex(&relationship.id.0), "lsn": first_lsn }),
             ),
         ] {
             s.query_cypher(&CypherQuery {
@@ -3719,6 +3758,9 @@ itest!(
         ));
         drop(memories);
         let mut relationships = s.stream_all_relationships().await;
+        // Two rows of one type share an LSN: whichever sorts first, the
+        // other does not advance the cursor, and the error must come before
+        // any row of that page.
         assert!(matches!(
             relationships.next().await,
             Some(Err(StorageError::CorruptMetadata {
@@ -3726,6 +3768,75 @@ itest!(
                 ..
             }))
         ));
+        assert!(
+            relationships.next().await.is_none(),
+            "an error ends the relationship stream"
+        );
+    }
+);
+
+itest!(
+    a_non_positive_relationship_lsn_stops_the_relationship_stream,
+    {
+        use exocortex_kernel::kinds::FIXES;
+        let s = connect("cursor-negative").await;
+        let from = mem("cursor-neg-from", 3, Visibility::Org);
+        let to = mem("cursor-neg-to", 3, Visibility::Org);
+        let relationship = rel(from.id, to.id, FIXES.0);
+        s.upsert_batch(&[from, to], std::slice::from_ref(&relationship))
+            .await
+            .unwrap();
+        s.query_cypher(&CypherQuery {
+            template_id: "integration_corrupt_relationship_stream_lsn",
+            params: serde_json::json!({ "rel_id": id_hex(&relationship.id.0), "lsn": -1 }),
+            read_only: false,
+            deadline: Utc::now() + Duration::seconds(5),
+        })
+        .await
+        .unwrap();
+        let mut relationships = s.stream_all_relationships().await;
+        assert!(
+            matches!(
+                relationships.next().await,
+                Some(Err(StorageError::CorruptMetadata {
+                    key: "stream_cursor",
+                    ..
+                }))
+            ),
+            "a non-positive LSN reaches the cursor check, which refuses it"
+        );
+        assert!(relationships.next().await.is_none(), "and ends the stream");
+    }
+);
+
+itest!(
+    relationship_stream_meets_a_type_first_written_during_the_walk,
+    {
+        use exocortex_kernel::kinds::{CAUSES, FIXES};
+        let s = connect("stream-late-type").await;
+        let rows: Vec<Memory> = (0..4)
+            .map(|index| mem(&format!("late-{index}"), 3, Visibility::Org))
+            .collect();
+        s.upsert_batch(&rows, &[]).await.unwrap();
+        s.upsert_batch(&[], &[rel(rows[0].id, rows[1].id, FIXES.0)])
+            .await
+            .unwrap();
+
+        let mut stream = s.stream_all_relationships().await;
+        let mut kinds = std::collections::HashSet::new();
+        kinds.insert(stream.next().await.unwrap().unwrap().kind);
+        // A kind the graph never held, written after the walk had opened
+        // its cursors. The untyped page met such a row on its next page.
+        s.upsert_batch(&[], &[rel(rows[2].id, rows[3].id, CAUSES.0)])
+            .await
+            .unwrap();
+        while let Some(row) = stream.next().await {
+            kinds.insert(row.expect("every row decodes").kind);
+        }
+        assert!(
+            kinds.contains(&FIXES) && kinds.contains(&CAUSES),
+            "the walk serves the late type too: {kinds:?}"
+        );
     }
 );
 
@@ -3963,7 +4074,7 @@ itest!(
         // stopped at the armed pause instead of answering at once.
         s.pause_next_lsn_for_testing();
         let refused = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            scaled(StdDuration::from_secs(5)),
             s.upsert_batch(&[], &rows(oversized)),
         )
         .await;
@@ -4075,6 +4186,49 @@ itest!(connect_ensures_the_governed_import_key_index_once, {
         serde_json::json!(["_GovernedImport", ["key"]]),
     )
     .await;
+});
+
+itest!(connect_ensures_each_relationship_types_lsn_index_once, {
+    let graph = fresh_graph("lsn_index_connect");
+    let first = connect_graph("lsn_index_connect-a", graph.clone()).await;
+    let from = mem("lsn-index-from", 3, Visibility::Org);
+    let to = mem("lsn-index-to", 3, Visibility::Org);
+    first
+        .upsert_batch(&[from.clone(), to.clone()], &[rel(from.id, to.id, 1)])
+        .await
+        .unwrap();
+    // The first connection walked no stream, so the type's index does not
+    // exist until a connection makes it.
+    let second = connect_graph("lsn_index_connect-b", graph.clone()).await;
+    let listed = indexed_labels(&second).await;
+    for name in ["Fixes", "FixedBy"] {
+        assert!(
+            listed.contains(&serde_json::json!([name, ["lsn"]])),
+            "connect must index {name}'s LSN: {listed:?}"
+        );
+    }
+    assert_eq!(
+        second.take_relationship_index_creations(),
+        2,
+        "one index per relationship type the graph holds"
+    );
+    let third = connect_graph("lsn_index_connect-c", graph).await;
+    let listed = indexed_labels(&third).await;
+    for name in ["Fixes", "FixedBy"] {
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|row| *row == &serde_json::json!([name, ["lsn"]]))
+                .count(),
+            1,
+            "a reconnect must find the index, not add a second one: {listed:?}"
+        );
+    }
+    assert_eq!(
+        third.take_relationship_index_creations(),
+        0,
+        "a reconnect reads the store's index list and creates nothing"
+    );
 });
 
 /// D79: attempts follow at once, for the tests that count them; a parked
@@ -4377,7 +4531,7 @@ itest!(a_cancelled_query_gives_its_connection_back, {
     // A read that reaches the store and outlives the client's response
     // ceiling answers with an error (D88's class, not a lost connection):
     // only a pool that never lends again runs out the whole allowance.
-    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + scaled(StdDuration::from_secs(20));
     let again = loop {
         match tokio::time::timeout_at(deadline, s.get_relationships(&ids)).await {
             Ok(Ok(rows)) => break rows,
@@ -4472,11 +4626,13 @@ itest!(
             tokio::spawn(async move { a.upsert_batch_once(key, &[], &rows).await })
         };
         tokio::time::timeout(
-            StdDuration::from_secs(10),
+            scaled(StdDuration::from_secs(10)),
             a.wait_for_paused_lsn_for_testing(),
         )
         .await
-        .expect("the keyed commit allocates its LSN before its marker");
+        .unwrap_or_else(|elapsed| {
+            panic!("the keyed commit allocates its LSN before its marker: {elapsed:?}; load averages {}", load_averages())
+        });
         let higher = mem("keyed-guard-higher", 3, Visibility::Org);
         b.upsert_memory(&higher)
             .await
@@ -4679,6 +4835,88 @@ itest!(connect_reclaims_journal_fragments_no_active_journal_owns, {
     assert_eq!(active.cycle_id.as_str(), "live-cycle");
 });
 
+/// Puts back the two slowlog settings a measurement changes when it drops,
+/// so a failed assertion does not leave them behind on the store.
+struct SlowlogSettings {
+    conn: redis::aio::ConnectionManager,
+    threshold: Option<i64>,
+    max_len: Option<i64>,
+}
+
+impl SlowlogSettings {
+    async fn capture(conn: redis::aio::ConnectionManager) -> Self {
+        let read = |setting: &'static str| {
+            let mut conn = conn.clone();
+            async move {
+                let reply: redis::Value = redis::cmd("CONFIG")
+                    .arg("GET")
+                    .arg(setting)
+                    .query_async(&mut conn)
+                    .await
+                    .expect("read a slowlog setting");
+                match reply {
+                    redis::Value::Array(values) => values.last().and_then(|value| match value {
+                        redis::Value::BulkString(text) => {
+                            String::from_utf8_lossy(text).parse::<i64>().ok()
+                        }
+                        redis::Value::Int(number) => Some(*number),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+            }
+        };
+        Self {
+            threshold: read("slowlog-log-slower-than").await,
+            max_len: read("slowlog-max-len").await,
+            conn,
+        }
+    }
+}
+
+impl SlowlogSettings {
+    /// Put the settings back now; the drop guard covers a panic before this.
+    async fn restore(&mut self, conn: &mut redis::aio::ConnectionManager) {
+        for (setting, value) in [
+            ("slowlog-log-slower-than", self.threshold.take()),
+            ("slowlog-max-len", self.max_len.take()),
+        ] {
+            if let Some(value) = value {
+                let _: Result<(), redis::RedisError> = redis::cmd("CONFIG")
+                    .arg("SET")
+                    .arg(setting)
+                    .arg(value)
+                    .query_async(conn)
+                    .await;
+            }
+        }
+    }
+}
+
+impl Drop for SlowlogSettings {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for (setting, value) in [
+            ("slowlog-log-slower-than", &self.threshold),
+            ("slowlog-max-len", &self.max_len),
+        ] {
+            if let Some(value) = *value {
+                let mut conn = self.conn.clone();
+                runtime.spawn(async move {
+                    let _: Result<(), redis::RedisError> = redis::cmd("CONFIG")
+                        .arg("SET")
+                        .arg(setting)
+                        .arg(value)
+                        .query_async(&mut conn)
+                        .await;
+                });
+            }
+        }
+    }
+}
+
 /// D88's measurement, opt-in: `EXOCORTEX_REAL_GRAPH_FALKOR_URL` names a
 /// store holding a copy of a real graph under its live name. Connecting
 /// creates each type's LSN index; the test then walks the relationship
@@ -4693,10 +4931,7 @@ async fn relationship_stream_page_cost_on_a_real_graph_copy() {
         );
         return;
     };
-    let multiplier: f64 = std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1.0);
+    let multiplier = timing_multiplier();
     let redis_url = url.replacen("falkor://", "redis://", 1);
     let s = FalkorStorage::connect(
         FalkorConfig {
@@ -4715,6 +4950,7 @@ async fn relationship_stream_page_cost_on_a_real_graph_copy() {
         .get_connection_manager()
         .await
         .expect("connect to the copy's store");
+    let mut restore_slowlog = SlowlogSettings::capture(conn.clone()).await;
     let _: () = redis::cmd("CONFIG")
         .arg("SET")
         .arg("slowlog-log-slower-than")
@@ -4794,8 +5030,12 @@ async fn relationship_stream_page_cost_on_a_real_graph_copy() {
         s.take_stream_page_counts().1,
         "every page the walk fetched is on the slowlog"
     );
+    restore_slowlog.restore(&mut conn).await;
     assert!(
         slowest_ms < 20.0 * multiplier,
-        "a page of the relationship stream took {slowest_ms:.1} ms: the scan-and-sort page is back (D88)"
+        "a page of the relationship stream took {slowest_ms:.1} ms against {} ms: the page scans \
+         again (D88), or the store is loaded; load averages {}",
+        20.0 * multiplier,
+        load_averages()
     );
 }

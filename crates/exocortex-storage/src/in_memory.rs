@@ -25,6 +25,8 @@ struct InMemoryInner {
     /// Serializes lease turnover with every mutation. A fenced write holds
     /// this gate from token validation through the staged state swap.
     mutation_gate: Mutex<()>,
+    #[cfg(feature = "testing")]
+    state_snapshot_reads: AtomicU64,
     memories: Mutex<HashMap<MemoryId, Vec<Memory>>>, // history stack per id
     rels: Mutex<HashMap<RelationshipId, Vec<Relationship>>>,
     rels_by_node: Mutex<HashMap<MemoryId, std::collections::HashSet<RelationshipId>>>,
@@ -248,6 +250,8 @@ impl InMemoryStorage {
                 invalidation_subscription_pause: Default::default(),
                 #[cfg(feature = "testing")]
                 memory_snapshot_pause: Default::default(),
+                #[cfg(feature = "testing")]
+                state_snapshot_reads: Default::default(),
             }),
             lsn: std::sync::Arc::new(AtomicU64::new(0)),
             feed: tokio::sync::broadcast::channel(4096).0,
@@ -296,6 +300,14 @@ impl InMemoryStorage {
     #[doc(hidden)]
     pub fn take_journaled_restore_rows(&self) -> Vec<usize> {
         std::mem::take(&mut *self.inner.journaled_restore_rows.lock().unwrap())
+    }
+
+    /// Reset and return how many state snapshots were read (D88): a
+    /// hydration must take its frontier without one.
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn take_state_snapshot_reads(&self) -> u64 {
+        self.inner.state_snapshot_reads.swap(0, Ordering::SeqCst)
     }
 
     /// Refuse every ingest commit of more than `rows` rows the way the
@@ -1993,7 +2005,15 @@ impl Storage for InMemoryStorage {
         rows.truncate(filter.limit as usize);
         Ok(rows)
     }
+    async fn backend_lsn_frontier(&self) -> Result<u64, StorageError> {
+        Ok(self.lsn.load(Ordering::SeqCst))
+    }
+
     async fn get_state_at(&self, t: DateTime<Utc>) -> Result<GraphSnapshot, StorageError> {
+        #[cfg(feature = "testing")]
+        self.inner
+            .state_snapshot_reads
+            .fetch_add(1, Ordering::SeqCst);
         let store = self.inner.memories.lock().unwrap();
         let rels = self.inner.rels.lock().unwrap();
         let valid =
