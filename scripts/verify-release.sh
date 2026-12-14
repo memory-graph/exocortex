@@ -42,7 +42,9 @@ spawn_canary() {
   fi
   [ -n "${EXOCORTEX_SKIP_SPAWN_CANARY:-}" ] && return 0
   local _canary_src _canary_bin _canary_max _canary_t0 _canary_pid _canary_ok
-  _canary_src="$(mktemp -t exocortex_spawn_canary).rs"
+  # A template with X's: GNU and busybox mktemp refuse one without them
+  # (the canary is darwin-only in the matrix, but its fixture forces it on).
+  _canary_src="$(mktemp -t exocortex_spawn_canary.XXXXXX).rs"
   _canary_bin="${_canary_src%.rs}"
   printf 'fn main() {}\n' > "$_canary_src"
   if ! rustc --edition 2021 --crate-name exocortex_spawn_canary \
