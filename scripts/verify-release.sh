@@ -27,7 +27,21 @@ fi
 # never-before-seen binary, time its first exec, and refuse to start
 # when it exceeds the bound. EXOCORTEX_SKIP_SPAWN_CANARY=1 opts out
 # (CI's linux runners never take this branch).
-if [ "$(uname -s)" = "Darwin" ] && [ -z "${EXOCORTEX_SKIP_SPAWN_CANARY:-}" ]; then
+# REL12: the canary runs before every phase, not only before the first.
+# On 2026-12-14 one passed in 1 s at the start, three build phases then
+# produced a few hundred fresh binaries, and the test phase's first execs
+# waited 7.5 minutes each behind the assessment queue for ten hours with
+# nothing in the log to say so. EXOCORTEX_FORCE_SPAWN_CANARY=1 runs it on
+# any platform (the fixture in scripts/tests); the summary names the phase
+# a run stopped in.
+_matrix_current="startup"
+spawn_canary() {
+  local label="$1"
+  if [ "$(uname -s)" != "Darwin" ] && [ -z "${EXOCORTEX_FORCE_SPAWN_CANARY:-}" ]; then
+    return 0
+  fi
+  [ -n "${EXOCORTEX_SKIP_SPAWN_CANARY:-}" ] && return 0
+  local _canary_src _canary_bin _canary_max _canary_t0 _canary_pid _canary_ok
   _canary_src="$(mktemp -t exocortex_spawn_canary).rs"
   _canary_bin="${_canary_src%.rs}"
   printf 'fn main() {}\n' > "$_canary_src"
@@ -46,22 +60,25 @@ if [ "$(uname -s)" = "Darwin" ] && [ -z "${EXOCORTEX_SKIP_SPAWN_CANARY:-}" ]; th
     done
     if [ -n "$_canary_ok" ]; then
       wait "$_canary_pid" 2>/dev/null || true
-      printf '[matrix] %2ds  spawn-canary (first-exec assessment)\n' "$(( ${SECONDS:-0} - _canary_t0 ))" >&2
+      printf '[matrix] %2ds  spawn-canary before %s\n' \
+        "$(( ${SECONDS:-0} - _canary_t0 ))" "$label" >&2
     else
       kill -9 "$_canary_pid" 2>/dev/null || true
-      echo "[matrix] spawn canary FAILED: a fresh binary's first exec exceeded ${_canary_max}s — the macOS process-assessment queue is degraded (REL6). Reboot the machine, or publish with PUBLISH_VERIFY=ci (REL5)." >&2
+      echo "[matrix] spawn canary FAILED before $label: a fresh binary's first exec exceeded ${_canary_max}s — the macOS process-assessment queue is degraded (REL6, REL12). Reboot the machine, or publish with PUBLISH_VERIFY=ci (REL5)." >&2
       rm -f "$_canary_src" "$_canary_bin"
       exit 1
     fi
   fi
   rm -f "$_canary_src" "$_canary_bin"
-fi
+}
 
 _MATRIX_START=${SECONDS:-0}
 _matrix_total_before=$_MATRIX_START
 phase() {
   local name="$1"; shift
   local t0=${SECONDS:-0}
+  _matrix_current="$name"
+  spawn_canary "$name"
   "$@"
   local rc=$?
   printf '[matrix] %4ds  %s\n' "$(( ${SECONDS:-0} - t0 ))" "$name" >&2
@@ -69,8 +86,11 @@ phase() {
 }
 # set -e kills the function on failure, so also record failures via EXIT.
 _matrix_summary() {
-  printf '[matrix] %4ds  TOTAL (phases instrumented from second %s)\n' \
-    "$(( ${SECONDS:-0} - _MATRIX_START ))" "$_MATRIX_START" >&2
+  local rc=$?
+  local stopped=""
+  [ "$rc" -eq 0 ] || stopped="  STOPPED in ${_matrix_current} (exit ${rc})"
+  printf '[matrix] %4ds  TOTAL (phases instrumented from second %s)%s\n' \
+    "$(( ${SECONDS:-0} - _MATRIX_START ))" "$_MATRIX_START" "$stopped" >&2
 }
 trap _matrix_summary EXIT
 
