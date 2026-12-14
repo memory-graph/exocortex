@@ -296,3 +296,223 @@ async fn a_settled_cycle_leaves_no_journal_fragments() {
         "the settled cycle leaves no fragments behind"
     );
 }
+
+/// Two places set, so any two members share at most one place (cosine
+/// 0.5): a cycle strengthens their edges instead of merging near-duplicates.
+fn two_place(index: usize) -> Vec<f32> {
+    let mut vector = vec![0.0; 64];
+    vector[(index / 16) % 16] = 1.0;
+    vector[32 + (index % 16)] = 1.0;
+    vector
+}
+
+async fn record_queries_over(conn: &mut redis::aio::ConnectionManager, micros: i64) {
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("slowlog-log-slower-than")
+        .arg(micros)
+        .query_async(conn)
+        .await
+        .expect("set the slowlog threshold");
+    let _: () = redis::cmd("SLOWLOG")
+        .arg("RESET")
+        .query_async(conn)
+        .await
+        .expect("reset the slowlog");
+}
+
+/// The slowest query the slowlog holds for one graph: its duration in
+/// milliseconds, the start of its Cypher, and how many of the graph's queries
+/// the slowlog recorded.
+async fn slowest_graph_query_ms(
+    conn: &mut redis::aio::ConnectionManager,
+    graph: &str,
+) -> (f64, String, usize) {
+    let reply: redis::Value = redis::cmd("SLOWLOG")
+        .arg("GET")
+        .arg(2000)
+        .query_async(conn)
+        .await
+        .expect("read the slowlog");
+    let redis::Value::Array(entries) = reply else {
+        return (0.0, String::new(), 0);
+    };
+    let mut slowest_ms: f64 = 0.0;
+    let mut slowest_cypher = String::new();
+    let mut recorded = 0;
+    for entry in entries {
+        let redis::Value::Array(fields) = entry else {
+            continue;
+        };
+        let Some(redis::Value::Array(args)) = fields.get(3) else {
+            continue;
+        };
+        let on_this_graph = matches!(
+            args.get(1),
+            Some(redis::Value::BulkString(name)) if name.as_slice() == graph.as_bytes()
+        );
+        if !on_this_graph {
+            continue;
+        }
+        let Some(redis::Value::Int(micros)) = fields.get(2) else {
+            continue;
+        };
+        recorded += 1;
+        let millis = *micros as f64 / 1000.0;
+        if millis > slowest_ms {
+            slowest_ms = millis;
+            slowest_cypher = match args.get(2) {
+                Some(redis::Value::BulkString(cypher)) => String::from_utf8_lossy(cypher)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(110)
+                    .collect(),
+                _ => String::new(),
+            };
+        }
+    }
+    (slowest_ms, slowest_cypher, recorded)
+}
+
+/// Round 15's carried check: which query in a cycle grows with its working
+/// set. A piece journals only its own rows since R15-2, so no query of a
+/// cycle should scale with the rows it strengthens; the first one that does
+/// marks the step size at which a piece outlives the client's response
+/// ceiling. Opt-in (`EXOCORTEX_SIZE_SWEEP=5000,20000,50000`, the default when\n/// set to anything else): it seeds up to 50,000 edges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycles_slowest_query_does_not_grow_with_its_working_set() {
+    let Ok(url) = std::env::var("FALKOR_URL") else {
+        eprintln!("SKIP journal_live: FALKOR_URL is absent; live Falkor suite unexecuted");
+        return;
+    };
+    if std::env::var("EXOCORTEX_SIZE_SWEEP").is_err() {
+        eprintln!(
+            "SKIP a_cycles_slowest_query_does_not_grow_with_its_working_set: \
+             EXOCORTEX_SIZE_SWEEP is unset; the size sweep is opt-in"
+        );
+        return;
+    }
+    let multiplier: f64 = std::env::var("EXOCORTEX_TIMING_MULTIPLIER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1.0);
+    let onto = Arc::new(
+        Ontology::from_packs(vec![
+            exocortex_pack_dev_v1::pack_def(),
+            exocortex_pack_study_v1::pack_def(),
+        ])
+        .unwrap(),
+    );
+    let mut conn = redis::Client::open(url.replacen("falkor://", "redis://", 1))
+        .expect("a Redis URL")
+        .get_connection_manager()
+        .await
+        .expect("connect to live FalkorDB");
+    let region = RegionKey {
+        org: "o".into(),
+        project: "p".into(),
+        memory_type: 3,
+    };
+    let kind = onto.kind_id("RelatedTo").unwrap();
+    let mut sizes: Vec<usize> = std::env::var("EXOCORTEX_SIZE_SWEEP")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|size| size.trim().parse::<usize>().ok())
+        .filter(|size| *size >= 1_000)
+        .collect();
+    if sizes.is_empty() {
+        sizes = vec![5_000, 20_000, 50_000];
+    }
+    let mut failures = Vec::new();
+    for &edges in &sizes {
+        let members = (edges as f64).sqrt() as usize + 1;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let graph = format!("exocortex_test_dreams_sweep_{edges}_{nanos}");
+        let storage = Arc::new(
+            FalkorStorage::connect(
+                FalkorConfig {
+                    falkor_url: url.clone(),
+                    redis_url: url.replacen("falkor://", "redis://", 1),
+                    graph_name: graph.clone(),
+                    org_id: "o".into(),
+                    node_id: "dreams-sweep".into(),
+                },
+                onto.clone(),
+            )
+            .await
+            .expect("connect"),
+        );
+        let rows: Vec<Memory> = (0..members)
+            .map(|index| memory(index, two_place(index)))
+            .collect();
+        let mut relationships = Vec::with_capacity(edges);
+        'pairs: for from in &rows {
+            for to in &rows {
+                if from.id != to.id {
+                    relationships.push(relationship(from.id, to.id, kind));
+                    if relationships.len() == edges {
+                        break 'pairs;
+                    }
+                }
+            }
+        }
+        for chunk in rows.chunks(25) {
+            storage.upsert_batch(chunk, &[]).await.unwrap();
+        }
+        for chunk in relationships.chunks(64) {
+            storage.upsert_batch(&[], chunk).await.unwrap();
+        }
+        let engine = DreamsEngine::new(
+            storage.clone(),
+            DreamsTrigger::default(),
+            0.01,
+            0.05,
+            false,
+            "pack-sweep".into(),
+        )
+        .with_ontology(onto.clone());
+
+        record_queries_over(&mut conn, 20_000).await;
+        let started = std::time::Instant::now();
+        let cycle = engine.try_consolidate(&region).await;
+        let (slowest_ms, slowest_cypher, recorded) =
+            slowest_graph_query_ms(&mut conn, &graph).await;
+        let strengthened = cycle
+            .as_ref()
+            .map(|result| result.strengthened.len())
+            .unwrap_or(0);
+        eprintln!(
+            "SIZE_SWEEP edges={edges} members={members} strengthened={strengthened} cycle_ok={} \
+             queries_over_20ms={recorded} slowest_query_ms={slowest_ms:.1} cycle_s={:.1} slowest={slowest_cypher:?}",
+            cycle.is_ok(),
+            started.elapsed().as_secs_f64()
+        );
+        match cycle {
+            Ok(result) => {
+                assert!(
+                    result.strengthened.len() >= edges.min(1_000),
+                    "a cycle large enough to commit in many pieces ran"
+                );
+                assert_eq!(
+                    journal_fragments(&storage, &lease_key()).await,
+                    0,
+                    "the settled cycle leaves no fragments behind"
+                );
+            }
+            Err(error) => failures.push(format!(
+                "the {edges}-edge cycle failed ({error}); its slowest query took {slowest_ms:.0} ms: {slowest_cypher}"
+            )),
+        }
+        if slowest_ms >= 500.0 * multiplier {
+            failures.push(format!(
+                "a query of the {edges}-edge cycle took {slowest_ms:.0} ms, past the client's 500 ms ceiling: {slowest_cypher}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

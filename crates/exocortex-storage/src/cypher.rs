@@ -1289,23 +1289,29 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // D91: a region is read a page at a time behind one cursor. One query
+    // for a whole region outlived the store client's response ceiling while
+    // decoding a reply of about ten thousand rows, although the store had
+    // answered in tens of milliseconds; the cursor is the id each read
+    // already sorts on, so the order a caller sees does not change.
     reg!(Template {
         id: "memories_in_region",
         read_only: true,
-        required_params: &["org_id", "project_id", "memory_type", "limit"],
+        required_params: &["org_id", "project_id", "memory_type", "after", "limit"],
         cypher: r#"
             MATCH (m:Memory)
             WHERE m.memory_type_id = $memory_type
               AND ($org_id = '*' OR m.tenant_id = $org_id)
               AND ($project_id = '*' OR m.project_id = $project_id)
-            RETURN m ORDER BY m.id ASC LIMIT $limit
+              AND ($after = '' OR m.id > $after)
+            RETURN m, m.id AS row_id ORDER BY m.id ASC LIMIT $limit
         "#,
     });
 
     reg!(Template {
         id: "current_relationships_in_region",
         read_only: true,
-        required_params: &["org_id", "project_id", "memory_type", "limit"],
+        required_params: &["org_id", "project_id", "memory_type", "after", "limit"],
         cypher: r#"
             MATCH (a:Memory)-[r]->(b:Memory)
             WHERE r.lsn IS NOT NULL
@@ -1314,16 +1320,15 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND ($org_id = '*' OR (a.tenant_id = $org_id AND b.tenant_id = $org_id))
               AND ($project_id = '*' OR
                    (a.project_id = $project_id AND b.project_id = $project_id))
-            RETURN r
-            ORDER BY a.id ASC, b.id ASC, type(r) ASC, r.id ASC
-            LIMIT $limit
+              AND ($after = '' OR r.id > $after)
+            RETURN r, r.id AS row_id ORDER BY r.id ASC LIMIT $limit
         "#,
     });
 
     reg!(Template {
         id: "relationships_in_region",
         read_only: true,
-        required_params: &["org_id", "project_id", "memory_type", "limit"],
+        required_params: &["org_id", "project_id", "memory_type", "after", "limit"],
         cypher: r#"
             MATCH (a:Memory)-[r]->(b:Memory)
             WHERE r.lsn IS NOT NULL
@@ -1333,9 +1338,8 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND ($org_id = '*' OR (a.tenant_id = $org_id AND b.tenant_id = $org_id))
               AND ($project_id = '*' OR
                    (a.project_id = $project_id AND b.project_id = $project_id))
-            RETURN r
-            ORDER BY a.id ASC, b.id ASC, type(r) ASC, r.id ASC
-            LIMIT $limit
+              AND ($after = '' OR r.id > $after)
+            RETURN r, r.id AS row_id ORDER BY r.id ASC LIMIT $limit
         "#,
     });
 

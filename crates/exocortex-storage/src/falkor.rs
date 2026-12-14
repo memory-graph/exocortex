@@ -69,6 +69,8 @@ pub struct FalkorStorage {
     #[cfg(feature = "integration")]
     stream_relationship_pages: AtomicU64,
     #[cfg(feature = "integration")]
+    region_read_pages: AtomicU64,
+    #[cfg(feature = "integration")]
     legacy_repair_queries: AtomicU64,
     #[cfg(feature = "integration")]
     migration_peak_rows: AtomicU64,
@@ -445,6 +447,9 @@ fn decode_stream_lsn(
 
 const STORAGE_SCHEMA_VERSION: i64 = 1;
 
+/// D91: rows per page of a region read, the bulk streams' page.
+const REGION_READ_PAGE_ROWS: u32 = 500;
+
 fn schema_needs_migration(rows: &[Vec<FalkorValue>]) -> Result<bool, StorageError> {
     match rows.first().and_then(|row| row.first()) {
         Some(FalkorValue::I64(STORAGE_SCHEMA_VERSION)) => Ok(false),
@@ -592,6 +597,8 @@ impl FalkorStorage {
             stream_memory_pages: AtomicU64::new(0),
             #[cfg(feature = "integration")]
             stream_relationship_pages: AtomicU64::new(0),
+            #[cfg(feature = "integration")]
+            region_read_pages: AtomicU64::new(0),
             #[cfg(feature = "integration")]
             legacy_repair_queries: AtomicU64::new(0),
             #[cfg(feature = "integration")]
@@ -3857,18 +3864,8 @@ impl Storage for FalkorStorage {
         region: &RegionKey,
         limit: u32,
     ) -> Result<Vec<Relationship>, StorageError> {
-        let query_limit = limit.saturating_add(1);
         let rows = self
-            .run_template(
-                "relationships_in_region",
-                &serde_json::json!({
-                    "org_id": region.org,
-                    "project_id": region.project,
-                    "memory_type": region.memory_type,
-                    "limit": query_limit,
-                }),
-                true,
-            )
+            .paged_region_rows("relationships_in_region", region, limit)
             .await?;
         if rows.len() > limit as usize {
             return Err(StorageError::Backend(format!(
@@ -3897,16 +3894,7 @@ impl Storage for FalkorStorage {
         limit: u32,
     ) -> Result<Vec<Memory>, StorageError> {
         let rows = self
-            .run_template(
-                "memories_in_region",
-                &serde_json::json!({
-                    "org_id": region.org,
-                    "project_id": region.project,
-                    "memory_type": region.memory_type,
-                    "limit": limit.saturating_add(1),
-                }),
-                true,
-            )
+            .paged_region_rows("memories_in_region", region, limit)
             .await?;
         if rows.len() > limit as usize {
             return Err(StorageError::Backend(format!(
@@ -3925,26 +3913,28 @@ impl Storage for FalkorStorage {
         limit: u32,
     ) -> Result<Vec<Relationship>, StorageError> {
         let rows = self
-            .run_template(
-                "current_relationships_in_region",
-                &serde_json::json!({
-                    "org_id": region.org,
-                    "project_id": region.project,
-                    "memory_type": region.memory_type,
-                    "limit": limit.saturating_add(1),
-                }),
-                true,
-            )
+            .paged_region_rows("current_relationships_in_region", region, limit)
             .await?;
         if rows.len() > limit as usize {
             return Err(StorageError::Backend(format!(
                 "region relationship budget exceeded: more than {limit} rows"
             )));
         }
-        rows.iter()
+        // The pages arrive in id order; a caller sees the canonical order.
+        let mut relationships: Vec<_> = rows
+            .iter()
             .filter_map(|row| row.first())
             .map(relationship_from_value)
-            .collect()
+            .collect::<Result<_, _>>()?;
+        relationships.sort_by_key(|relationship| {
+            (
+                relationship.from,
+                relationship.to,
+                relationship.kind,
+                relationship.id,
+            )
+        });
+        Ok(relationships)
     }
 
     async fn memories_sharing_attributes(
@@ -4855,6 +4845,50 @@ impl FalkorStorage {
         serde_json::to_string(&v).expect("patched row serializes")
     }
 
+    /// D91: one region read as pages behind the id cursor its template sorts
+    /// on. At most `limit + 1` rows are fetched, so an overflowing region is
+    /// still refused rather than truncated, and no single reply grows with
+    /// the region.
+    async fn paged_region_rows(
+        &self,
+        template_id: &str,
+        region: &RegionKey,
+        limit: u32,
+    ) -> Result<Vec<Vec<FalkorValue>>, StorageError> {
+        let mut rows = Vec::new();
+        let mut after = String::new();
+        while rows.len() <= limit as usize {
+            let wanted = REGION_READ_PAGE_ROWS.min(limit.saturating_add(1) - rows.len() as u32);
+            #[cfg(feature = "integration")]
+            self.region_read_pages.fetch_add(1, Ordering::Relaxed);
+            let page = self
+                .run_template(
+                    template_id,
+                    &serde_json::json!({
+                        "org_id": region.org,
+                        "project_id": region.project,
+                        "memory_type": region.memory_type,
+                        "after": after,
+                        "limit": wanted,
+                    }),
+                    true,
+                )
+                .await?;
+            let done = page.len() < wanted as usize;
+            after = page
+                .last()
+                .and_then(|row| row.get(1))
+                .map(falkor_value_to_json)
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default();
+            rows.extend(page);
+            if done {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
     /// Graph name accessor for tests.
     pub fn graph_name_clone(&self) -> String {
         self.graph.clone()
@@ -4868,6 +4902,12 @@ impl FalkorStorage {
             self.stream_memory_pages.swap(0, Ordering::Relaxed),
             self.stream_relationship_pages.swap(0, Ordering::Relaxed),
         )
+    }
+    /// Reset and return the pages fetched by the region reads (D91).
+    #[doc(hidden)]
+    #[cfg(feature = "integration")]
+    pub fn take_region_read_page_count(&self) -> u64 {
+        self.region_read_pages.swap(0, Ordering::Relaxed)
     }
     /// Reset and return compatibility-repair template executions.
     #[doc(hidden)]

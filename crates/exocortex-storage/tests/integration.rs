@@ -2824,6 +2824,107 @@ itest!(
     }
 );
 
+itest!(region_reads_come_in_pages_and_keep_their_limit_live, {
+    let s = connect("region-pages").await;
+    // Past one page of each read (500 rows). One query for a whole
+    // region outlived the store client's response ceiling at about ten
+    // thousand rows, although the store answered in tens of
+    // milliseconds (D91).
+    const MEMORIES: usize = 520;
+    const EDGES: usize = 1_100;
+    let mut rows: Vec<Memory> = (0..MEMORIES)
+        .map(|index| mem(&format!("region-page-{index}"), 3, Visibility::Org))
+        .collect();
+    for memory in &mut rows {
+        memory.context.project_id = Some("proj".into());
+    }
+    for chunk in rows.chunks(21) {
+        s.upsert_batch(chunk, &[]).await.unwrap();
+    }
+    let mut edges = Vec::with_capacity(EDGES);
+    'pairs: for from in &rows {
+        for to in &rows {
+            if from.id != to.id {
+                edges.push(rel(from.id, to.id, 1));
+                if edges.len() == EDGES {
+                    break 'pairs;
+                }
+            }
+        }
+    }
+    for chunk in edges.chunks(64) {
+        s.upsert_batch(&[], chunk).await.unwrap();
+    }
+    let region = RegionKey {
+        org: "test-org".into(),
+        project: "proj".into(),
+        memory_type: 3,
+    };
+    // Every edge arrives with its inverse companion in the region.
+    let in_region = 2 * EDGES as u32;
+
+    s.take_region_read_page_count();
+    let memories = s
+        .memories_in_region(&region, MEMORIES as u32 + 10)
+        .await
+        .unwrap();
+    assert_eq!(memories.len(), MEMORIES, "the whole region, paged");
+    assert!(
+        memories.windows(2).all(|pair| pair[0].id < pair[1].id),
+        "in id order"
+    );
+    assert_eq!(
+        s.take_region_read_page_count(),
+        2,
+        "read page by page, one page for the last twenty rows"
+    );
+
+    s.take_region_read_page_count();
+    let current = s
+        .current_relationships_in_region(&region, in_region)
+        .await
+        .unwrap();
+    assert_eq!(
+        current.len(),
+        in_region as usize,
+        "forward rows and their companions"
+    );
+    assert!(current.windows(2).all(|pair| {
+        (pair[0].from, pair[0].to, pair[0].kind, pair[0].id)
+            <= (pair[1].from, pair[1].to, pair[1].kind, pair[1].id)
+    }));
+    assert_eq!(
+        s.take_region_read_page_count(),
+        u64::from((in_region + 1).div_ceil(500)),
+        "one page per five hundred rows of the budget, and no more"
+    );
+    let error = s
+        .current_relationships_in_region(&region, in_region - 1)
+        .await
+        .expect_err("a region one row over its budget is refused");
+    assert!(
+        error.to_string().contains("budget exceeded"),
+        "named as the budget, got {error}"
+    );
+
+    s.take_region_read_page_count();
+    let open = s.relationships_in_region(&region, in_region).await.unwrap();
+    assert_eq!(open.len(), in_region as usize, "the same rows, still open");
+    assert_eq!(
+        s.take_region_read_page_count(),
+        u64::from((in_region + 1).div_ceil(500))
+    );
+    assert!(s.relationships_in_region(&region, 7).await.is_err());
+    let error = s
+        .memories_in_region(&region, MEMORIES as u32 - 1)
+        .await
+        .expect_err("a region one memory over its budget is refused");
+    assert!(
+        error.to_string().contains("budget exceeded"),
+        "named as the budget, got {error}"
+    );
+});
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bi_temporal_valid_at() {
     if falkor_url().is_none() {
