@@ -921,11 +921,47 @@ fn save_cursor(path: &std::path::Path, cursor: &str) -> Result<(), SdkError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, cursor)?;
-    std::fs::rename(&tmp, path)?;
+    save_cursor_durable(path, cursor)?;
     Ok(())
 }
+
+/// Write a durable cursor so a power loss leaves the old cursor or the new
+/// one, never a torn one: the value goes to a file of this save's own,
+/// is flushed to the disk before the rename, and the directory entry is
+/// flushed after it (D12). A temp name of its own means a stale `.tmp`
+/// of another save or process cannot block it.
+pub fn save_cursor_durable(path: &std::path::Path, value: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.{:#x}.tmp", std::process::id(), rand_state()));
+    let result = write_and_sync(&tmp, value).and_then(|()| {
+        std::fs::rename(&tmp, path)?;
+        sync_parent_directory(path);
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_and_sync(path: &std::path::Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()
+}
+
+/// The rename is durable only once the directory entry is on disk.
+#[cfg(unix)]
+fn sync_parent_directory(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_path: &std::path::Path) {}
 
 #[cfg(test)]
 mod feature_canary {

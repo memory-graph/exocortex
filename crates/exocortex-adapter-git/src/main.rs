@@ -43,12 +43,9 @@ struct Args {
 }
 
 fn save_cursor_atomic(path: &std::path::Path, value: &str) -> std::io::Result<()> {
-    // tmp+rename like the SDK's own save_cursor: a torn plain write
-    // truncates the resume point and the next run replays from a
-    // wrong-but-parseable instant.
-    let tmp = path.with_extension("cursor.tmp");
-    std::fs::write(&tmp, value)?;
-    std::fs::rename(&tmp, path)
+    // The SDK's durable write: a torn plain write truncates the resume
+    // point and the next run replays from a wrong-but-parseable instant.
+    exocortex_adapter_sdk::save_cursor_durable(path, value)
 }
 
 /// Stream `git log` and retain at most `max_records` complete records

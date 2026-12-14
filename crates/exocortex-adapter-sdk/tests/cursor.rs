@@ -139,3 +139,27 @@ async fn missing_cursor_is_no_cursor_corrupt_is_hard_error() {
         "corrupt cursor must not look like a transport failure: {err:?}"
     );
 }
+
+/// D12: the cursor's temp file is the save's own. A stale `c.tmp` (here
+/// a directory some other process left) must not block the save, and no
+/// temp file of the save stays behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_temp_file_does_not_block_the_cursor_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let cursor = dir.path().join("c.cursor");
+    std::fs::create_dir(cursor.with_extension("tmp")).unwrap();
+    exocortex_adapter_sdk::save_cursor_durable(&cursor, "w1")
+        .expect("a stale temp of another name never blocks the save");
+    assert_eq!(std::fs::read_to_string(&cursor).unwrap(), "w1");
+    let mut temps: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    temps.sort();
+    assert_eq!(
+        temps,
+        vec!["c.tmp".to_string()],
+        "only the stale directory the test made stays"
+    );
+}
