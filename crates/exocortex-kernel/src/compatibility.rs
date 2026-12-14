@@ -1270,12 +1270,7 @@ mod tests {
     // The pack! macro's generated boilerplate (entity enums, table
     // helpers) trips in-crate dead-code lints that pub pack crates
     // never see; scope the allows to the fixtures.
-    #[allow(
-        dead_code,
-        unused_mut,
-        clippy::redundant_field_names,
-        semicolon_in_expressions_from_macros
-    )]
+    #[allow(dead_code, unused_mut, clippy::redundant_field_names)]
     mod fed_a {
         crate::pack! {
             name: "fed-a",
@@ -1306,12 +1301,7 @@ mod tests {
         }
     }
 
-    #[allow(
-        dead_code,
-        unused_mut,
-        clippy::redundant_field_names,
-        semicolon_in_expressions_from_macros
-    )]
+    #[allow(dead_code, unused_mut, clippy::redundant_field_names)]
     mod fed_b {
         crate::pack! {
             name: "fed-b",
@@ -1334,6 +1324,62 @@ mod tests {
                 fed_b_rule(a, b) <- edge(a, b, BFunds), memory(a, _, _);
             }
         }
+    }
+
+    // The two self-inverse arms of `__kind_rows!` (fed-a and fed-b carry
+    // the named-inverse ones), so every arm that expands in expression
+    // position is compiled here with no allow for the trailing-semicolon
+    // lint: a semicolon put back into any arm fails the clippy gate.
+    #[allow(dead_code, unused_mut, clippy::redundant_field_names)]
+    mod kind_arms {
+        crate::pack! {
+            name: "kind-arms",
+            version: "1.0.0",
+            kernel_min: "1.0.0",
+
+            memory_types! { ArmFix, ArmProblem, }
+
+            entity_types! { ArmThing, }
+
+            kinds! {
+                ABound => bucket: Causal, inverse: Self, bi: true, default_strength: 0.50, kernel_const: IN_SESSION,
+                APlain => bucket: Context, inverse: Self, bi: true, default_strength: 0.50,
+            }
+
+            type_triples! {
+                ABound => (ArmFix, ArmProblem),
+                APlain => (_, _),
+            }
+
+            crepe_rules! {
+                kind_arms_rule(a, b) <- edge(a, b, ABound), memory(a, _, _);
+            }
+        }
+    }
+
+    /// A self-inverse kind, with or without a kernel constant, is its own
+    /// inverse on one authored row: no read-only companion is minted for it
+    /// (R-T4), and the kernel-bound row names its constant.
+    #[test]
+    fn self_inverse_kind_arms_emit_one_row_without_a_companion() {
+        let rows: Vec<(&str, &str, &str, bool)> = kind_arms::KIND_TABLE
+            .iter()
+            .map(|row| {
+                (
+                    row.name,
+                    row.inverse_name.unwrap_or_default(),
+                    row.kernel_const_name,
+                    row.companion,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("ABound", "ABound", "IN_SESSION", false),
+                ("APlain", "APlain", "", false),
+            ]
+        );
     }
 
     fn both() -> [PackDef; 2] {

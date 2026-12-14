@@ -303,7 +303,7 @@ macro_rules! __kind_rows {
                 },
             ]
             $($rest)*
-        );
+        )
     };
     // Self-inverse, plain:
     (@rows
@@ -324,7 +324,7 @@ macro_rules! __kind_rows {
                 },
             ]
             $($rest)*
-        );
+        )
     };
     // Named inverse, kernel-const bound:
     (@rows
@@ -354,7 +354,7 @@ macro_rules! __kind_rows {
                 },
             ]
             $($rest)*
-        );
+        )
     };
     // Named inverse, plain:
     (@rows
@@ -384,7 +384,7 @@ macro_rules! __kind_rows {
                 },
             ]
             $($rest)*
-        );
+        )
     };
 }
 
