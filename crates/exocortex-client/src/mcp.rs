@@ -915,3 +915,137 @@ mod schema_inline_tests {
         assert_eq!(foreign, json!({ "$ref": "https://example.com/other" }));
     }
 }
+
+/// D69 lifted `wal_row_parts` out of the offline path; these pin what the
+/// offline refusal answers and what the row carries.
+#[cfg(test)]
+mod wal_row_parts_tests {
+    use super::{wal_row_parts, EdgeHintInput, EndSessionArgs, MemoryDraftInput};
+
+    fn args() -> EndSessionArgs {
+        EndSessionArgs {
+            session_id: Some("session-1".into()),
+            project_id: "project-1".into(),
+            team_id: None,
+            memories: vec![MemoryDraftInput {
+                draft_key: "k1".into(),
+                memory_type: "Fix".into(),
+                title: "A fix".into(),
+                content: "What was fixed and how.".into(),
+                visibility: "org".into(),
+                tags: vec!["rust".into()],
+            }],
+            edges: vec![],
+        }
+    }
+
+    fn code(args: &EndSessionArgs) -> String {
+        let ontology =
+            exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
+                .unwrap();
+        match wal_row_parts(&ontology, "org", "user", args) {
+            Ok(_) => "ok".into(),
+            Err((code, detail)) => format!("{code}: {detail}"),
+        }
+    }
+
+    #[test]
+    fn the_row_carries_the_session_stamp_and_one_id_per_draft() {
+        let ontology =
+            exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
+                .unwrap();
+        let parts = wal_row_parts(&ontology, "org", "user", &args()).expect("a valid batch");
+        assert_eq!(parts.session_id, "session-1");
+        assert_eq!(parts.batch_id.len(), 64, "a 32-byte id in hex");
+        assert_eq!(parts.draft_keys, vec!["k1".to_string()]);
+        assert_eq!(parts.tags, vec![vec!["rust".to_string()]]);
+        assert_eq!(parts.memory_ids.len(), 1);
+        assert_eq!(parts.drafts.len(), 1);
+        let draft = &parts.drafts[0];
+        assert_eq!(draft.context.tenant_id.as_deref(), Some("org"));
+        assert_eq!(draft.context.user_id.as_deref(), Some("user"));
+        assert_eq!(draft.context.project_id.as_deref(), Some("project-1"));
+        assert_eq!(draft.context.session_id.as_deref(), Some("session-1"));
+    }
+
+    #[test]
+    fn the_refusals_keep_their_codes_and_name_the_offender() {
+        let mut no_session = args();
+        no_session.session_id = Some(String::new());
+        assert!(
+            code(&no_session).starts_with("invalid-params: session_id required"),
+            "{}",
+            code(&no_session)
+        );
+        let mut empty = args();
+        empty.memories.clear();
+        assert!(
+            code(&empty).starts_with("invalid-params: memories: expected 1..=5"),
+            "{}",
+            code(&empty)
+        );
+        let mut bad_type = args();
+        bad_type.memories[0].memory_type = "Nonsense".into();
+        assert!(
+            code(&bad_type).starts_with("unknown-memory-type: unknown memory type `Nonsense`"),
+            "{}",
+            code(&bad_type)
+        );
+        let mut bad_visibility = args();
+        bad_visibility.memories[0].visibility = "galaxy".into();
+        assert!(
+            code(&bad_visibility).starts_with("invalid-params: unknown visibility `galaxy`"),
+            "{}",
+            code(&bad_visibility)
+        );
+        let mut long_title = args();
+        long_title.memories[0].title = "x".repeat(201);
+        assert!(
+            code(&long_title).starts_with("validation:"),
+            "the kernel validator's refusal keeps its code: {}",
+            code(&long_title)
+        );
+        let mut edge_to_nowhere = args();
+        edge_to_nowhere.edges.push(EdgeHintInput {
+            from_draft_key: "missing".into(),
+            to_draft_key: "k1".into(),
+            to_memory_id: String::new(),
+            kind: "Solves".into(),
+            strength: 0.5,
+        });
+        assert!(
+            code(&edge_to_nowhere)
+                .starts_with("invalid-params: edge references unknown draft_key `missing`"),
+            "{}",
+            code(&edge_to_nowhere)
+        );
+        let mut edge_bad_id = args();
+        edge_bad_id.edges.push(EdgeHintInput {
+            from_draft_key: "k1".into(),
+            to_draft_key: String::new(),
+            to_memory_id: "not-a-memory-id".into(),
+            kind: "Solves".into(),
+            strength: 0.5,
+        });
+        assert!(
+            code(&edge_bad_id).starts_with(
+                "invalid-params: to_memory_id `not-a-memory-id` is not a 32-hex memory id"
+            ),
+            "{}",
+            code(&edge_bad_id)
+        );
+        let mut edge_bad_kind = args();
+        edge_bad_kind.edges.push(EdgeHintInput {
+            from_draft_key: "k1".into(),
+            to_draft_key: String::new(),
+            to_memory_id: exocortex_kernel::MemoryId::new_v7().to_hex(),
+            kind: "Teleports".into(),
+            strength: 0.5,
+        });
+        assert!(
+            code(&edge_bad_kind).starts_with("unknown-kind: unknown relationship kind `Teleports`"),
+            "{}",
+            code(&edge_bad_kind)
+        );
+    }
+}

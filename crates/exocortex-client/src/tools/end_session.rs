@@ -254,6 +254,9 @@ pub struct EndSessionTool {
 pub struct PhaseTimeouts {
     pub register: std::time::Duration,
     pub submit: std::time::Duration,
+    /// D69: the seconds before each retry of a wrapup buffered by a
+    /// submit deadline (four sleeps, five attempts).
+    pub resubmit_backoff: [u64; 4],
 }
 
 impl Default for PhaseTimeouts {
@@ -261,6 +264,7 @@ impl Default for PhaseTimeouts {
         Self {
             register: std::time::Duration::from_secs(20),
             submit: std::time::Duration::from_secs(30),
+            resubmit_backoff: [5, 15, 30, 30],
         }
     }
 }
@@ -716,6 +720,38 @@ impl EndSessionTool {
                 )));
             }
         };
+        // The idempotent append answers with any row that carries this batch
+        // id, whatever its state: one the server already committed, or one
+        // it rejected for good and nobody retries. The ack says which.
+        match wal.entry(local_lsn).ok().flatten().map(|entry| entry.state) {
+            Some(crate::wal::WalState::Synced { backend_lsn }) => {
+                return Some(Ok(EndSessionAck {
+                    accepted: 0,
+                    rejected: 0,
+                    assigned_lsn: backend_lsn,
+                    rejections: vec![],
+                    local_validation_failed: false,
+                    unverified,
+                    similar_to: vec![],
+                    sync_pending: false,
+                    local_lsns: vec![local_lsn],
+                    note: format!(
+                        "This wrapup was already committed by an earlier attempt \
+                         (backend LSN {backend_lsn}); nothing is owed."
+                    ),
+                }));
+            }
+            Some(crate::wal::WalState::Failed) => {
+                return Some(Err(rmcp::Error::internal_error(
+                    format!(
+                        "{retry_safe}; an earlier buffered copy of this wrapup was \
+                         rejected by the server and is not retried (its row is WAL LSN {local_lsn})"
+                    ),
+                    None,
+                )));
+            }
+            _ => {}
+        }
         BufferedSubmit::from_tool(self).spawn(wal.clone(), local_lsn, batch);
         tracing::warn!(
             local_lsn,
@@ -740,9 +776,18 @@ impl EndSessionTool {
     }
 }
 
+/// D69: which sessions buffer a wrapup that outlived its submit deadline.
+/// A live session does, unless it is an attached one: its WAL lives in a
+/// directory of its own that no later process drains, so a buffered wrapup
+/// would be lost where the deadline error tells the agent to retry.
+pub fn session_buffers_deadlined_wrapups(is_live: bool, is_attached: bool) -> bool {
+    is_live && !is_attached
+}
+
 /// D69: the bounded background resubmit of a wrapup that outlived its
 /// submit deadline. At most five attempts; the WAL row settles through the
-/// drain's own triage, and one left Pending is retried by the boot drain.
+/// drain's own triage, a retry-class answer costs an attempt, and one left
+/// Pending is retried by the boot drain.
 struct BufferedSubmit {
     live: Option<Arc<LiveBackend>>,
     client: IngestServiceClient<tonic::transport::Channel>,
@@ -751,7 +796,9 @@ struct BufferedSubmit {
     org_id: String,
     node_id: String,
     agent_id: String,
+    register_timeout: std::time::Duration,
     submit_timeout: std::time::Duration,
+    backoff: [u64; 4],
 }
 
 impl BufferedSubmit {
@@ -764,21 +811,24 @@ impl BufferedSubmit {
             org_id: tool.org_id.clone(),
             node_id: tool.node_id.clone(),
             agent_id: tool.agent_id.clone(),
+            register_timeout: tool.timeouts.register,
             submit_timeout: tool.timeouts.submit,
+            backoff: tool.timeouts.resubmit_backoff,
         }
     }
 
     fn spawn(self, wal: Arc<crate::wal::Wal>, local_lsn: u64, mut batch: IngestBatch) {
-        const BACKOFF_SECS: [u64; 4] = [5, 15, 30, 30];
         tokio::spawn(async move {
-            for attempt in 0..=BACKOFF_SECS.len() {
+            for attempt in 0..=self.backoff.len() {
                 if attempt > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(BACKOFF_SECS[attempt - 1]))
+                    tokio::time::sleep(std::time::Duration::from_secs(self.backoff[attempt - 1]))
                         .await;
-                    // D55: a replaced owner means a new endpoint and key.
-                    if let Some(live) = &self.live {
-                        live.adopt_replacement();
-                    }
+                }
+                // D55: a replaced owner means a new endpoint and key. The
+                // record is re-read before every attempt, the first one too:
+                // the owner may have been replaced while the deadline ran.
+                if let Some(live) = &self.live {
+                    live.adopt_replacement();
                 }
                 let (mut client, producer_key, bearer) = match &self.live {
                     Some(live) => live.acquire(),
@@ -807,32 +857,28 @@ impl BufferedSubmit {
                 };
                 exocortex_wire::signing::sign_registration(&producer_key, &mut registration);
                 let mut reg_req = tonic::Request::new(registration);
-                reg_req.set_timeout(self.submit_timeout);
+                reg_req.set_timeout(self.register_timeout);
                 if let Ok(v) = format!("Bearer {bearer}").parse() {
                     reg_req.metadata_mut().insert("authorization", v);
                 }
+                // An unregistered producer's submit is refused for good and
+                // would settle the row as Failed: a failed registration costs
+                // the attempt and nothing is submitted, as the boot drain does.
                 if let Err(e) = client.register_source(reg_req).await {
-                    tracing::warn!(attempt, %e, "buffered wrapup: register_source failed; submit will surface the cause");
+                    tracing::warn!(
+                        attempt,
+                        %e,
+                        "buffered wrapup: registration failed; retrying without submitting"
+                    );
+                    continue;
                 }
                 let mut req = tonic::Request::new(batch.clone());
                 req.set_timeout(self.submit_timeout);
                 if let Ok(v) = format!("Bearer {bearer}").parse() {
                     req.metadata_mut().insert("authorization", v);
                 }
-                match client.submit(req).await {
-                    Ok(response) => {
-                        let ack = response.into_inner();
-                        if let Ok(Some(entry)) = wal.entry(local_lsn) {
-                            let mut report = crate::drain::DrainReport::default();
-                            crate::drain::settle(&wal, &entry, ack, &mut report);
-                        }
-                        tracing::info!(
-                            local_lsn,
-                            attempt,
-                            "end_session buffered wrapup resubmitted"
-                        );
-                        return;
-                    }
+                let response = match client.submit(req).await {
+                    Ok(response) => response.into_inner(),
                     Err(e) => {
                         tracing::warn!(
                             attempt,
@@ -840,12 +886,54 @@ impl BufferedSubmit {
                             %e,
                             "end_session buffered wrapup resubmit failed; retrying"
                         );
+                        continue;
                     }
+                };
+                let entry = match wal.entry(local_lsn) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => {
+                        tracing::warn!(
+                            local_lsn,
+                            "buffered wrapup: its WAL row is gone; nothing to settle"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            local_lsn,
+                            %error,
+                            "buffered wrapup: its WAL row is unreadable; left as it is"
+                        );
+                        return;
+                    }
+                };
+                let mut report = crate::drain::DrainReport::default();
+                crate::drain::settle(&wal, &entry, response, &mut report);
+                if report.synced > 0 {
+                    tracing::info!(
+                        local_lsn,
+                        attempt,
+                        "end_session buffered wrapup resubmitted and settled"
+                    );
+                    return;
                 }
+                if report.failed > 0 {
+                    tracing::error!(
+                        local_lsn,
+                        attempt,
+                        "end_session buffered wrapup was rejected for good; its WAL row is Failed"
+                    );
+                    return;
+                }
+                tracing::warn!(
+                    local_lsn,
+                    attempt,
+                    "end_session buffered wrapup got a retry-class answer; retrying"
+                );
             }
             tracing::error!(
                 local_lsn,
-                "end_session buffered wrapup is still Pending after five resubmits; the boot drain retries it"
+                "end_session buffered wrapup is still Pending after five attempts; the boot drain retries it"
             );
         });
     }
@@ -884,6 +972,8 @@ mod deadline_tests {
     #[derive(Clone)]
     struct WedgedIngest {
         seen: Arc<std::sync::Mutex<Vec<String>>>,
+        /// `false` turns the wedge into an outright transport refusal.
+        wedge: bool,
     }
 
     #[tonic::async_trait]
@@ -904,6 +994,9 @@ mod deadline_tests {
                 .lock()
                 .unwrap()
                 .push(request.get_ref().batch_id.clone());
+            if !self.wedge {
+                return Err(tonic::Status::unavailable("node down"));
+            }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             unreachable!("the client deadline fires long before the wedge clears")
         }
@@ -948,11 +1041,6 @@ mod deadline_tests {
         }
     }
 
-    /// D69 (issue #13): a wedged submit must surface a deadline error
-    /// that NAMES the phase and states retry safety — the deterministic
-    /// batch id dedupes a verbatim retry, so the agent can resubmit
-    /// instead of guessing. Pre-D69 the message was a bare
-    /// `ingest: status: Deadline exceeded`.
     /// A tool wired to a wedged ingest server, with or without a WAL.
     async fn tool_against(
         addr: std::net::SocketAddr,
@@ -987,6 +1075,7 @@ mod deadline_tests {
             timeouts: PhaseTimeouts {
                 register: std::time::Duration::from_secs(5),
                 submit: std::time::Duration::from_millis(300),
+                resubmit_backoff: [0; 4],
             },
             wal,
         }
@@ -1032,6 +1121,7 @@ mod deadline_tests {
                     exocortex_wire::ingest::v1::ingest_service_server::IngestServiceServer::new(
                         WedgedIngest {
                             seen: seen_by_server,
+                            wedge: true,
                         },
                     ),
                 )
@@ -1049,12 +1139,167 @@ mod deadline_tests {
         assert!(ack.sync_pending, "the ack says the wrapup is only buffered");
         assert_eq!(ack.local_lsns, vec![1], "one row, at the WAL's first LSN");
         assert_eq!(ack.accepted, 0, "nothing is claimed committed");
+        assert_eq!(ack.assigned_lsn, 0, "no backend LSN is claimed");
+        assert!(
+            ack.note.contains("not readable yet"),
+            "the note says what the agent still cannot see: {}",
+            ack.note
+        );
+        assert!(
+            ack.note.contains("SAME session_id and drafts"),
+            "the note says how to retry safely: {}",
+            ack.note
+        );
+        // What the harness receives: the fields survive serialization.
+        let json = serde_json::to_string(&ack).unwrap();
+        assert!(json.contains("\"sync_pending\":true"), "{json}");
+        assert!(json.contains("\"local_lsns\":[1]"), "{json}");
+        assert!(json.contains("\"note\":"), "{json}");
         let entry = wal.entry(1).unwrap().expect("the row is on disk");
         assert!(matches!(entry.state, crate::wal::WalState::Pending));
         assert_eq!(
             entry.batch_id,
             seen.lock().unwrap()[0],
             "the row carries the failed submit's own batch id"
+        );
+        server.abort();
+        drop(tool);
+        drop(wal);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// D69: the idempotent append answers with any row that carries the
+    /// batch id, whatever its state. A copy the server already committed is
+    /// not announced as pending, and one it rejected for good is an error
+    /// that says so; only a pending row gets the buffered ack.
+    #[tokio::test]
+    async fn a_buffered_copy_the_server_settled_is_not_announced_as_pending() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let incoming = async_stream::stream! {
+                loop {
+                    if let Ok((socket, _)) = listener.accept().await {
+                        yield Ok::<_, std::io::Error>(socket);
+                    }
+                }
+            };
+            tonic::transport::Server::builder()
+                .add_service(
+                    exocortex_wire::ingest::v1::ingest_service_server::IngestServiceServer::new(
+                        WedgedIngest {
+                            seen: Default::default(),
+                            wedge: true,
+                        },
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "exocortex-degrade-settled-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let wal = Arc::new(crate::wal::Wal::open(&dir).unwrap());
+        let tool = tool_against(addr, Some(wal.clone())).await;
+        let first = tool
+            .handle(wedged_args())
+            .await
+            .expect("the first attempt is buffered");
+        assert!(first.sync_pending, "a pending row is announced as pending");
+
+        // The background resubmit settled the row meanwhile: a retry must
+        // not call a committed wrapup pending.
+        wal.mark_synced(1, 42).unwrap();
+        let again = tool
+            .handle(wedged_args())
+            .await
+            .expect("a committed copy is not an error");
+        assert!(!again.sync_pending, "a committed row is not pending");
+        assert_eq!(again.assigned_lsn, 42, "the ack names the earlier commit");
+        assert_eq!(again.local_lsns, vec![1], "the same row, not a second one");
+
+        // A copy the server rejected for good: the retry must not claim it
+        // is saved and in flight.
+        wal.mark_failed(1).unwrap();
+        let err = tool
+            .handle(wedged_args())
+            .await
+            .expect_err("a rejected copy is not announced as pending");
+        let message = err.to_string();
+        assert!(
+            message.contains("rejected by the server"),
+            "names what happened to the earlier copy: {message}"
+        );
+        assert!(
+            message.contains("SAME session_id and drafts"),
+            "keeps the retry guidance: {message}"
+        );
+        server.abort();
+    }
+
+    /// D69: an attached session's WAL lives in a directory of its own that
+    /// no later process drains, so it must not be told a wrapup is saved
+    /// there: only a session whose WAL outlives it buffers.
+    #[test]
+    fn only_a_live_session_that_is_not_attached_buffers() {
+        assert!(session_buffers_deadlined_wrapups(true, false));
+        assert!(
+            !session_buffers_deadlined_wrapups(true, true),
+            "an attached session keeps the deadline error"
+        );
+        assert!(!session_buffers_deadlined_wrapups(false, false));
+    }
+
+    /// D69: only a submit deadline buffers. A transport failure with no
+    /// replacement owner to adopt is still the error it always was, and
+    /// nothing is written to the WAL.
+    #[tokio::test]
+    async fn a_transport_failure_is_not_buffered() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let incoming = async_stream::stream! {
+                loop {
+                    if let Ok((socket, _)) = listener.accept().await {
+                        yield Ok::<_, std::io::Error>(socket);
+                    }
+                }
+            };
+            tonic::transport::Server::builder()
+                .add_service(
+                    exocortex_wire::ingest::v1::ingest_service_server::IngestServiceServer::new(
+                        WedgedIngest {
+                            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                            wedge: false,
+                        },
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "exocortex-degrade-transport-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let wal = Arc::new(crate::wal::Wal::open(&dir).unwrap());
+        let tool = tool_against(addr, Some(wal.clone())).await;
+        let err = tool
+            .handle(wedged_args())
+            .await
+            .expect_err("a transport failure is an error, buffered or not");
+        let message = err.to_string();
+        assert!(message.contains("ingest:"), "the cause surfaces: {message}");
+        assert!(
+            !message.contains("submit phase exceeded"),
+            "a transport failure is not named a deadline: {message}"
+        );
+        assert_eq!(
+            wal.pending_count().unwrap(),
+            0,
+            "nothing was written to the WAL"
         );
         server.abort();
     }
@@ -1079,6 +1324,7 @@ mod deadline_tests {
                     exocortex_wire::ingest::v1::ingest_service_server::IngestServiceServer::new(
                         WedgedIngest {
                             seen: Default::default(),
+                            wedge: true,
                         },
                     ),
                 )
@@ -1127,6 +1373,7 @@ mod deadline_tests {
                     exocortex_wire::ingest::v1::ingest_service_server::IngestServiceServer::new(
                         WedgedIngest {
                             seen: Default::default(),
+                            wedge: true,
                         },
                     ),
                 )

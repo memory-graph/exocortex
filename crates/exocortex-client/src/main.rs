@@ -446,6 +446,15 @@ fn main() -> anyhow::Result<()> {
                 let token = auth_token.clone();
                 let onto = ontology_for_drain.clone();
                 let node = format!("exocortex-mcp-client-{}", std::process::id());
+                // Only the rows that were pending at boot: a wrapup this
+                // process buffers later is resubmitted by its own writer,
+                // with the original wire batch (D69).
+                let boot_bound = wal
+                    .pending_entries()?
+                    .iter()
+                    .map(|entry| entry.local_lsn)
+                    .max()
+                    .unwrap_or(0);
                 tokio::spawn(async move {
                     exocortex_client::drain::drain_all(
                         wal,
@@ -456,6 +465,7 @@ fn main() -> anyhow::Result<()> {
                         token,
                         onto,
                         node,
+                        boot_bound,
                     )
                     .await;
                 });
@@ -470,9 +480,19 @@ fn main() -> anyhow::Result<()> {
                     auth_token.clone().unwrap_or_default(),
                 ))
             });
-            // D69: only a standalone session buffers a wrapup that
-            // outlives its submit deadline; it keeps the WAL anyway.
-            let wal_for_tool = live.as_ref().map(|_| wal.clone());
+            // D69: a session buffers a wrapup that outlives its submit
+            // deadline when its WAL outlives it. An attached session's WAL
+            // is its own and is never drained by a later process, so it
+            // keeps the deadline error instead.
+            let attached = std::env::var("EXOCORTEX_ATTACHED").ok().as_deref() == Some("1");
+            let wal_for_tool = live
+                .as_ref()
+                .filter(|_| {
+                    exocortex_client::tools::end_session::session_buffers_deadlined_wrapups(
+                        true, attached,
+                    )
+                })
+                .map(|_| wal.clone());
             let tool = exocortex_client::tools::end_session::EndSessionTool {
                 client: exocortex_wire::ingest::v1::ingest_service_client::IngestServiceClient::new(
                     channel,

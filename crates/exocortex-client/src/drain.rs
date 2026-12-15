@@ -46,10 +46,43 @@ pub async fn drain_once(
     ontology: &Ontology,
     node_id: &str,
 ) -> Result<DrainReport, tonic::Status> {
+    drain_once_bounded(
+        wal,
+        client,
+        hmac_key,
+        fingerprint,
+        org_id,
+        auth_token,
+        ontology,
+        node_id,
+        u64::MAX,
+    )
+    .await
+}
+
+/// `drain_once` over the rows up to `boot_bound` only. A row this process
+/// wrote after boot belongs to its writer, who resubmits the original
+/// wire batch; the drain's rebuilt row carries less (it drops edges to
+/// existing memories and the producer's project), so a boot drain still
+/// looping over an older stuck row must not take it (D69).
+#[allow(clippy::too_many_arguments)] // W1: one struct-shaped pipeline, not API surface
+pub async fn drain_once_bounded(
+    wal: &Wal,
+    client: &mut IngestServiceClient<Channel>,
+    hmac_key: &[u8; 32],
+    fingerprint: [u8; 32],
+    org_id: &str,
+    auth_token: Option<&str>,
+    ontology: &Ontology,
+    node_id: &str,
+    boot_bound: u64,
+) -> Result<DrainReport, tonic::Status> {
     let mut report = DrainReport::default();
     for entry in wal
         .pending_entries()
         .map_err(|error| tonic::Status::data_loss(error.to_string()))?
+        .into_iter()
+        .filter(|entry| entry.local_lsn <= boot_bound)
     {
         report.attempted += 1;
         let mut batch = match rebuild_batch(&entry, fingerprint, org_id, ontology) {
@@ -438,7 +471,10 @@ fn hex16(b: &[u8; 16]) -> String {
     out
 }
 
-/// Convenience: run passes until quiescent (startup flush).
+/// Run passes over the rows that were pending at boot until quiescent (the
+/// startup flush). Bounded to `boot_bound`, the highest local LSN pending
+/// when the process started: a row this process wrote after boot belongs to
+/// its writer, who resubmits the original wire batch (D69).
 #[allow(clippy::too_many_arguments)]
 pub async fn drain_all(
     wal: Arc<Wal>,
@@ -449,9 +485,10 @@ pub async fn drain_all(
     auth_token: Option<String>,
     ontology: Arc<Ontology>,
     node_id: String,
+    boot_bound: u64,
 ) {
     loop {
-        match drain_once(
+        match drain_once_bounded(
             &wal,
             client,
             &hmac_key,
@@ -460,6 +497,7 @@ pub async fn drain_all(
             auth_token.as_deref(),
             &ontology,
             &node_id,
+            boot_bound,
         )
         .await
         {
