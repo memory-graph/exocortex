@@ -1058,6 +1058,67 @@ mod scope_tests {
         assert!(pre.rejections.is_empty(), "{:?}", pre.rejections);
         assert_eq!(pre.would_accept, 1);
     }
+
+    /// R-T11b: a project-visible draft is judged under the batch's scope.
+    /// With its project the self-preflight is clean; without it the draft
+    /// is refused, the missing scope named, before any wire work.
+    #[tokio::test]
+    async fn a_project_draft_without_its_project_is_refused_before_the_wire() {
+        let tool = tool();
+        let with_project = tool.self_preflight(&args("project-a", None));
+        assert!(
+            with_project.rejections.is_empty(),
+            "{:?}",
+            with_project.rejections
+        );
+        assert_eq!(with_project.would_accept, 1);
+
+        let mut unscoped = args("", None);
+        unscoped.memories[0].visibility = "project".into();
+        let refused = tool.self_preflight(&unscoped);
+        assert_eq!(refused.would_accept, 0);
+        assert_eq!(refused.rejections.len(), 1, "{:?}", refused.rejections);
+        assert_eq!(refused.rejections[0].draft_key, "p1");
+        assert_eq!(refused.rejections[0].code, "Unknown");
+        assert_eq!(
+            refused.rejections[0].detail,
+            "visibility project needs its project: set project_id (nobody could read the row otherwise)"
+        );
+        assert!(refused.rejections[0].correction.contains("project_id"));
+
+        // The tool answers the local verdict and sends nothing: the
+        // backend behind this tool is a dead port.
+        let ack = tool.handle(unscoped).await.unwrap();
+        assert!(ack.local_validation_failed, "{ack:?}");
+        assert_eq!(ack.accepted, 0);
+        assert_eq!(ack.rejected, 1);
+        assert_eq!(ack.rejections[0].code, "Unknown");
+        assert!(ack.rejections[0].detail.contains("needs its project"));
+        assert!(ack.rejections[0].correction.contains("project_id"));
+    }
+
+    /// R-T11b: a team-visible draft needs the batch's team the same way.
+    #[tokio::test]
+    async fn a_team_draft_is_judged_under_the_batch_team() {
+        let tool = tool();
+        let mut team = args("", Some("team-a"));
+        team.memories[0].visibility = "team".into();
+        let with_team = tool.self_preflight(&team);
+        assert!(
+            with_team.rejections.is_empty(),
+            "{:?}",
+            with_team.rejections
+        );
+
+        team.team_id = None;
+        let refused = tool.self_preflight(&team);
+        assert_eq!(refused.rejections.len(), 1, "{:?}", refused.rejections);
+        assert_eq!(refused.rejections[0].code, "Unknown");
+        assert_eq!(
+            refused.rejections[0].detail,
+            "visibility team needs its team: set team_id (nobody could read the row otherwise)"
+        );
+    }
 }
 
 #[cfg(test)]

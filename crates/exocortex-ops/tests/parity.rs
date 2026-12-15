@@ -1654,6 +1654,18 @@ async fn preflight_wrapup_validates_under_the_batch_scope() {
     let scoped = run("project-a", "project").await.unwrap();
     assert_eq!(scoped["would_accept"], 1, "{scoped}");
     assert_eq!(scoped["would_reject"], 0, "{scoped}");
+    // R-T11b: without the project the label is refused, the scope named.
+    let unscoped = run("", "project").await.unwrap();
+    assert_eq!(unscoped["would_accept"], 0, "{unscoped}");
+    assert_eq!(unscoped["would_reject"], 1, "{unscoped}");
+    assert_eq!(unscoped["rejections"][0]["code"], "Unknown");
+    assert!(
+        unscoped["rejections"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("visibility project needs its project"),
+        "{unscoped}"
+    );
 }
 
 /// D4 (§24 q5): `reindex_embeddings` is admin-only and fails LOUDLY on

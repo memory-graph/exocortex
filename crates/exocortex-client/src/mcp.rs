@@ -607,9 +607,9 @@ impl ExocortexMcp {
     ) -> Result<String, String> {
         let cache = self.cache.clone();
         let org = self.org.to_string();
-        // The proposed batch's project joins the LOOKUP scope only — the
-        // same widening end_session's self-preflight applies — so a
-        // cross-batch edge target in the batch's own project resolves.
+        // The proposed batch's project joins the LOOKUP scope — the same
+        // widening end_session's self-preflight applies — so a cross-batch
+        // edge target in the batch's own project resolves.
         let mut vc = self.effective_vc();
         if !project_id.is_empty() && !vc.project_ids.iter().any(|p| p.as_str() == project_id) {
             vc.project_ids.push(project_id.clone().into());
@@ -1008,6 +1008,14 @@ mod wal_row_parts_tests {
             code(&bad_visibility).starts_with("invalid-params: unknown visibility `galaxy`"),
             "{}",
             code(&bad_visibility)
+        );
+        let mut unscoped_project = args();
+        unscoped_project.project_id = String::new();
+        unscoped_project.memories[0].visibility = "project".into();
+        let refusal = code(&unscoped_project);
+        assert!(
+            refusal.starts_with("validation: visibility project needs its project"),
+            "a project row with no project is refused on the offline path too: {refusal}"
         );
         let mut long_title = args();
         long_title.memories[0].title = "x".repeat(201);

@@ -50,6 +50,12 @@ pub enum KernelError {
     SummaryBounds,
     /// additional_metadata exceeds 8 KiB serialized (R-T10).
     MetadataTooLarge,
+    /// A Project row names no project, or a Team row names no team: the
+    /// read paths require the scope, so nobody could ever read the row.
+    MissingScope {
+        /// The visibility the draft asked for.
+        visibility: Visibility,
+    },
     /// Score out of [0.0, 1.0].
     ScoreOutOfRange(f32),
     /// Two packs declare the same memory/entity type name (KP2: silently
@@ -87,6 +93,17 @@ impl std::fmt::Display for KernelError {
             KernelError::MetadataTooLarge => {
                 write!(f, "additional_metadata exceeds 8 KiB serialized (R-T10)")
             }
+            KernelError::MissingScope { visibility } => match visibility {
+                Visibility::Project => write!(
+                    f,
+                    "visibility project needs its project: set project_id (nobody could read the row otherwise)"
+                ),
+                Visibility::Team => write!(
+                    f,
+                    "visibility team needs its team: set team_id (nobody could read the row otherwise)"
+                ),
+                other => write!(f, "visibility {other:?} needs a scope"),
+            },
             KernelError::ScoreOutOfRange(v) => write!(f, "score {v} out of [0.0, 1.0]"),
             KernelError::DuplicateTypeName(name) => write!(
                 f,

@@ -21,12 +21,14 @@ fn ontology() -> Arc<Ontology> {
 }
 
 /// One verdict row: a wire draft, the kernel-expected verdict, and the
-/// ingest-expected verdict (they must agree).
+/// ingest-expected verdict (they must agree). `detail` is a substring the
+/// ingest row's explanation must carry (W4: the kernel's own words).
 struct Row {
     name: &'static str,
     draft: WireDraft,
     kernel: Result<(), KernelError>,
     reject: Option<exocortex_wire::ingest::v1::RejectCode>,
+    detail: Option<&'static str>,
 }
 
 fn wire(key: &str, mt: &str, title: &str, vis: i32) -> WireDraft {
@@ -51,29 +53,52 @@ fn rows() -> Vec<Row> {
     let mut v = Vec::new();
     v.push(Row {
         name: "valid",
-        draft: wire("k", "Fix", "a valid title", 1),
+        draft: wire("k", "Fix", "a valid title", 3),
         kernel: Ok(()),
         reject: None,
+        detail: None,
     });
     v.push(Row {
         name: "empty title",
         draft: wire("k", "Fix", "", 1),
         kernel: Err(TitleBounds),
         reject: Some(RejectCode::Unknown),
+        detail: None,
     });
     v.push(Row {
         name: "title over 200 chars",
         draft: wire("k", "Fix", &"x".repeat(201), 1),
         kernel: Err(TitleBounds),
         reject: Some(RejectCode::Unknown),
+        detail: None,
     });
     // KP3: 200 chars of multi-byte content is VALID (chars, not bytes).
     let cjk: String = "漢".repeat(200);
     v.push(Row {
         name: "200 CJK chars (valid, KP3)",
-        draft: wire("k", "Fix", &cjk, 1),
+        draft: wire("k", "Fix", &cjk, 3),
         kernel: Ok(()),
         reject: None,
+        detail: None,
+    });
+    // A row's label must be backed by its scope, or nobody could read it.
+    v.push(Row {
+        name: "project visibility names no project",
+        draft: wire("k", "Fix", "t", 1),
+        kernel: Err(MissingScope {
+            visibility: Visibility::Project,
+        }),
+        reject: Some(RejectCode::Unknown),
+        detail: Some("visibility project needs its project"),
+    });
+    v.push(Row {
+        name: "team visibility names no team",
+        draft: wire("k", "Fix", "t", 2),
+        kernel: Err(MissingScope {
+            visibility: Visibility::Team,
+        }),
+        reject: Some(RejectCode::Unknown),
+        detail: Some("visibility team needs its team"),
     });
     v.push(Row {
         name: "visibility widening",
@@ -84,6 +109,7 @@ fn rows() -> Vec<Row> {
             attempted: Visibility::Public,
         }),
         reject: Some(RejectCode::VisibilityWidening),
+        detail: None,
     });
     v.push(Row {
         name: "unknown memory type",
@@ -92,6 +118,7 @@ fn rows() -> Vec<Row> {
             u32::MAX,
         ))), // resolved pre-kernel on both paths
         reject: Some(RejectCode::UnknownMemoryType),
+        detail: None,
     });
     v
 }
@@ -184,12 +211,26 @@ async fn verdicts_agree_row_for_row() {
         let ack = srv.submit(Request::new(b)).await.unwrap().into_inner();
         match row.reject {
             None => assert_eq!(ack.accepted, 1, "row `{}`: ingest accepted", row.name),
-            Some(code) => assert!(
-                ack.rejections.iter().any(|r| r.code == code as i32),
-                "row `{}`: ingest rejected with {code:?}, got {:?}",
-                row.name,
-                ack.rejections
-            ),
+            Some(code) => {
+                let rejection = ack
+                    .rejections
+                    .iter()
+                    .find(|r| r.code == code as i32)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "row `{}`: ingest rejected with {code:?}, got {:?}",
+                            row.name, ack.rejections
+                        )
+                    });
+                if let Some(detail) = row.detail {
+                    assert!(
+                        rejection.detail.contains(detail),
+                        "row `{}`: the ingest row names the cause, got {:?}",
+                        row.name,
+                        rejection.detail
+                    );
+                }
+            }
         }
     }
 }

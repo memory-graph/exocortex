@@ -347,9 +347,52 @@ fn agent_tools_serve_the_documented_payload_contract() {
         "P3: deterministic correction rides the rejection: {pre}"
     );
 
-    // -- playbook_version: one version string, both content hashes.
+    // -- R-T11b (D96): the tool judges a scoped label under the batch's
+    //    scope. A project draft with the batch's project passes; without
+    //    it the draft is refused, the missing scope named.
+    let project_draft = |title: &str| {
+        let mut d = draft("p", "Problem", title, "body");
+        d["visibility"] = serde_json::json!("project");
+        d
+    };
     c.send_all(&[call(
         18,
+        "exocortex.preflight_wrapup",
+        serde_json::json!({
+            "project_id": "proj",
+            "memories": [project_draft("Pool exhausted under its project")],
+            "edges": []
+        }),
+    )]);
+    let scoped = payload(&c.read_line());
+    assert_eq!(scoped["would_accept"].as_u64(), Some(1), "{scoped}");
+    assert_eq!(scoped["would_reject"].as_u64(), Some(0), "{scoped}");
+    c.send_all(&[call(
+        19,
+        "exocortex.preflight_wrapup",
+        serde_json::json!({
+            "project_id": "",
+            "memories": [project_draft("Pool exhausted with no project")],
+            "edges": []
+        }),
+    )]);
+    let unscoped = payload(&c.read_line());
+    assert_eq!(unscoped["would_reject"].as_u64(), Some(1), "{unscoped}");
+    assert_eq!(
+        unscoped["rejections"][0]["code"].as_str(),
+        Some("Unknown"),
+        "{unscoped}"
+    );
+    assert!(
+        unscoped["rejections"][0]["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("needs its project")),
+        "the refusal names the missing scope: {unscoped}"
+    );
+
+    // -- playbook_version: one version string, both content hashes.
+    c.send_all(&[call(
+        20,
         "exocortex.playbook_version",
         serde_json::json!({}),
     )]);

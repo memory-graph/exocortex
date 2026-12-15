@@ -604,7 +604,7 @@
         },
         "project_id": {
           "default": "",
-          "description": "Project id (future context stamping; unused by validation).",
+          "description": "Project id: the scope the batch would be written under. It widens the lookup (R12-45) and backs a project-visible draft — a `project` row without its project is refused (R-T11b).",
           "type": "string"
         }
       },

@@ -1030,7 +1030,9 @@ pub struct PreflightWrapupOp;
 /// Input for `preflight_wrapup`.
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub struct PreflightWrapupInput {
-    /// Project id (future context stamping; unused by validation).
+    /// Project id: the scope the batch would be written under. It widens
+    /// the lookup (R12-45) and backs a project-visible draft — a
+    /// `project` row without its project is refused (R-T11b).
     #[serde(default)]
     pub project_id: String,
     /// Proposed memory drafts.
@@ -1072,7 +1074,8 @@ impl Operation for PreflightWrapupOp {
             &input.edges,
             // D96: the validator judges each draft as the server would
             // store it — under the batch's own scope. This input carries
-            // a project only; the team is empty (none).
+            // a project only, so a team-visible draft is refused with the
+            // team named: the scope cannot be expressed here.
             crate::preflight::BatchScope {
                 project_id: &input.project_id,
                 team_id: "",

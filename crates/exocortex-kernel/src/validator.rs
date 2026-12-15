@@ -15,6 +15,7 @@ pub struct SourceCeiling {
 /// Enforces:
 ///  - R-T5..R-T10 field bounds
 ///  - R-T11a no-widening
+///  - R-T11b a Project row names its project and a Team row its team
 ///  - R-T17 type-triple rules
 pub fn validate_draft(
     onto: &Ontology,
@@ -44,6 +45,21 @@ pub fn validate_draft(
             source: ceiling.source,
             ceiling: ceiling.ceiling,
             attempted: draft.visibility,
+        });
+    }
+    // R-T11b: a row's label is backed by its scope — a Project row names
+    // its project and a Team row its team; an empty scope is no scope.
+    // The read paths require both (§17.2), so a row written without them
+    // would exist and never be returned to anyone.
+    let scope_missing = |scope: Option<&smol_str::SmolStr>| scope.is_none_or(|id| id.is_empty());
+    if draft.visibility == Visibility::Project && scope_missing(draft.context.project_id.as_ref()) {
+        return Err(KernelError::MissingScope {
+            visibility: Visibility::Project,
+        });
+    }
+    if draft.visibility == Visibility::Team && scope_missing(draft.context.team_id.as_ref()) {
+        return Err(KernelError::MissingScope {
+            visibility: Visibility::Team,
         });
     }
     // R-T17

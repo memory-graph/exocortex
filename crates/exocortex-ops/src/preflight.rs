@@ -419,6 +419,12 @@ fn kernel_correction(e: &exocortex_kernel::KernelError) -> String {
         KernelError::VisibilityWidening { .. } => {
             "Visibility above the source ceiling. Drop to a lower label.".to_string()
         }
+        KernelError::MissingScope { .. } => {
+            "A project-visible memory needs the batch's project_id and a team-visible one \
+             its team_id (end_session takes both); without the scope nobody could read the \
+             row. Pass the scope with the batch, or use visibility org or private."
+                .to_string()
+        }
         KernelError::InvalidTypeTriple { kind, from } => format!(
             "Kind {kind:?} does not accept from-type {from}; check the kind catalogue — `RelatedTo` is the always-valid fallback."
         ),
@@ -580,5 +586,57 @@ mod tests {
         );
         assert_eq!(unscoped.context.project_id, None);
         assert_eq!(unscoped.context.team_id, None);
+    }
+
+    /// D96 (R-T11b): the label is judged under the batch's scope. A
+    /// project-visible draft is clean with its project and refused without
+    /// it, the missing scope named in the detail and the correction; a
+    /// team-visible draft likewise with its team.
+    #[test]
+    fn a_scoped_label_without_its_scope_is_refused() {
+        let onto = ontology();
+        let project = [draft("p", "Problem", "Pool exhausted")];
+        let clean = validate_batch(&onto, &project, &[], SCOPE, |_| None);
+        assert!(clean.rejections.is_empty(), "{:?}", clean.rejections);
+        assert_eq!(clean.would_accept, 1);
+
+        let none = BatchScope::default();
+        let refused = validate_batch(&onto, &project, &[], none, |_| None);
+        assert_eq!(refused.would_accept, 0);
+        assert_eq!(refused.would_reject, 1);
+        assert_eq!(refused.rejections[0].draft_key, "p");
+        assert_eq!(refused.rejections[0].code, "Unknown");
+        assert_eq!(
+            refused.rejections[0].detail,
+            "visibility project needs its project: set project_id (nobody could read the row otherwise)"
+        );
+        assert!(refused.rejections[0].correction.contains("project_id"));
+
+        let mut team_draft = draft("t", "Problem", "Pool exhausted");
+        team_draft.visibility = "team".into();
+        let team = [team_draft];
+        let with_team = validate_batch(
+            &onto,
+            &team,
+            &[],
+            BatchScope {
+                project_id: "",
+                team_id: "team-a",
+            },
+            |_| None,
+        );
+        assert!(
+            with_team.rejections.is_empty(),
+            "{:?}",
+            with_team.rejections
+        );
+        // The project-only scope names no team: refused the same way.
+        let no_team = validate_batch(&onto, &team, &[], SCOPE, |_| None);
+        assert_eq!(no_team.rejections[0].code, "Unknown");
+        assert_eq!(
+            no_team.rejections[0].detail,
+            "visibility team needs its team: set team_id (nobody could read the row otherwise)"
+        );
+        assert!(no_team.rejections[0].correction.contains("team_id"));
     }
 }

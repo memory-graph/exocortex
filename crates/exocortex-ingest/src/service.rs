@@ -648,20 +648,20 @@ impl<S: Storage> IngestServer<S> {
         source: &SourceEntry,
         times: BatchTimes,
         principal: Option<&VisibilityContext>,
-    ) -> Result<Memory, RejectCode> {
+    ) -> Result<Memory, MemoryRejection> {
         let Some(mt) = self
             .ontology
             .memory_type_by_name
             .get(m.memory_type.as_str())
         else {
-            return Err(RejectCode::UnknownMemoryType);
+            return Err(RejectCode::UnknownMemoryType.into());
         };
         // W2 (audit): the KERNEL owns the rulebook — one validator for
         // the online path, the offline path, and any future producer.
         let vis = Self::vis_from_i32(m.visibility)?;
         let (tenant_id, user_id, project_id, team_id) = if let Some(principal) = principal {
             if vis > principal.max_visibility {
-                return Err(RejectCode::VisibilityWidening);
+                return Err(RejectCode::VisibilityWidening.into());
             }
             let metadata = batch
                 .producer
@@ -680,7 +680,7 @@ impl<S: Storage> IngestServer<S> {
                 && vis == Visibility::Project
                 && !requested_project.is_some_and(|id| project_granted(id, &principal.project_ids))
             {
-                return Err(RejectCode::VisibilityWidening);
+                return Err(RejectCode::VisibilityWidening.into());
             }
             if !self.allow_personal_scopes
                 && vis == Visibility::Team
@@ -691,7 +691,7 @@ impl<S: Storage> IngestServer<S> {
                         .any(|allowed| allowed.as_str() == id)
                 })
             {
-                return Err(RejectCode::VisibilityWidening);
+                return Err(RejectCode::VisibilityWidening.into());
             }
             (
                 Some(principal.org_id.clone()),
@@ -738,10 +738,15 @@ impl<S: Storage> IngestServer<S> {
                 ceiling: source.ceiling,
             },
         ) {
-            return Err(kernel_error_to_reject(&e));
+            // W4: the kernel's own words ride the row (R-T11b names the
+            // missing scope here), under the mapped wire code.
+            return Err(MemoryRejection {
+                code: kernel_error_to_reject(&e),
+                detail: e.to_string(),
+            });
         }
         if snapshot && m.external_key.is_none() {
-            return Err(RejectCode::MissingExternalKey);
+            return Err(RejectCode::MissingExternalKey.into());
         }
         // B8/B9: §18.6 fixes the widths — table_uuid is 16 bytes,
         // snapshot schema_hash is 32. Malformed coordinates are rejected,
@@ -749,12 +754,12 @@ impl<S: Storage> IngestServer<S> {
         // identity; a short hash silently zeroes provenance).
         if let Some(k) = &m.external_key {
             if k.table_uuid.len() != 16 {
-                return Err(RejectCode::InvalidExternalKey);
+                return Err(RejectCode::InvalidExternalKey.into());
             }
         }
         if let Some(s) = &batch.snapshot {
             if s.schema_hash.len() != 32 {
-                return Err(RejectCode::InvalidExternalKey);
+                return Err(RejectCode::InvalidExternalKey.into());
             }
         }
         let valid_from = match m.valid_from.as_ref() {
@@ -767,7 +772,7 @@ impl<S: Storage> IngestServer<S> {
             .map(|value| checked_timestamp(value.seconds, value.nanos))
             .transpose()?;
         if valid_until.is_some_and(|until| until < valid_from) {
-            return Err(RejectCode::Unknown);
+            return Err(RejectCode::Unknown.into());
         }
         let mut mem = Memory {
             id: MemoryId::new_v7(),
@@ -876,7 +881,7 @@ impl<S: Storage> IngestServer<S> {
                 if let Some(rights) = &rights {
                     if let Some(until) = rights.retention_until {
                         if until < valid_from {
-                            return Err(RejectCode::Unknown);
+                            return Err(RejectCode::Unknown.into());
                         }
                     }
                 }
@@ -1647,10 +1652,10 @@ impl<S: Storage + 'static> IngestServer<S> {
                     draft_ids.insert(draft.draft_key.clone(), memory.clone());
                     memories.push(memory);
                 }
-                Err(code) => rejections.push(RejectRow {
+                Err(rejection) => rejections.push(RejectRow {
                     draft_key: draft.draft_key.clone(),
-                    code: code as i32,
-                    detail: format!("{code:?}"),
+                    code: rejection.code as i32,
+                    detail: rejection.detail,
                 }),
             }
         }
@@ -3197,6 +3202,23 @@ fn session_id_of(source_uri: &str, source_flavor: &str) -> Option<smol_str::Smol
         .map(Into::into)
 }
 
+/// One memory draft's verdict: the wire code plus the explanation that
+/// rides its `RejectRow` (W4: the backend's own words). A bare code keeps
+/// its name as the detail; a kernel refusal carries the kernel's text.
+struct MemoryRejection {
+    code: RejectCode,
+    detail: String,
+}
+
+impl From<RejectCode> for MemoryRejection {
+    fn from(code: RejectCode) -> Self {
+        Self {
+            code,
+            detail: format!("{code:?}"),
+        }
+    }
+}
+
 /// W2: the exhaustive KernelError -> RejectCode mapping, compile-checked.
 fn kernel_error_to_reject(e: &exocortex_kernel::KernelError) -> RejectCode {
     use exocortex_kernel::KernelError;
@@ -3208,6 +3230,7 @@ fn kernel_error_to_reject(e: &exocortex_kernel::KernelError) -> RejectCode {
         KernelError::VisibilityWidening { .. } => RejectCode::VisibilityWidening,
         KernelError::UnknownKind(_) => RejectCode::UnknownKind,
         KernelError::InvalidTypeTriple { .. } => RejectCode::InvalidTypeTriple,
+        KernelError::MissingScope { .. } => RejectCode::Unknown,
         KernelError::ScoreOutOfRange(_) => RejectCode::Unknown,
         KernelError::InvalidActionInput(_) => RejectCode::Unknown,
         KernelError::DuplicatePack(_)

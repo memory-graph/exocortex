@@ -268,3 +268,45 @@ fn score_out_of_range_rejected() {
         Err(KernelError::ScoreOutOfRange(_))
     ));
 }
+
+#[test]
+fn a_scoped_visibility_needs_its_scope() {
+    let onto = test_ontology();
+    let mut project = draft("t");
+    project.visibility = Visibility::Project;
+    assert!(matches!(
+        validate_draft(&onto, &project, ceiling(Visibility::Org)),
+        Err(KernelError::MissingScope {
+            visibility: Visibility::Project
+        })
+    ));
+    project.context.project_id = Some("project-a".into());
+    assert!(validate_draft(&onto, &project, ceiling(Visibility::Org)).is_ok());
+
+    let mut team = draft("t");
+    team.visibility = Visibility::Team;
+    assert!(matches!(
+        validate_draft(&onto, &team, ceiling(Visibility::Org)),
+        Err(KernelError::MissingScope {
+            visibility: Visibility::Team
+        })
+    ));
+    team.context.team_id = Some("team-a".into());
+    assert!(validate_draft(&onto, &team, ceiling(Visibility::Org)).is_ok());
+
+    // An empty scope is no scope.
+    let mut empty = draft("t");
+    empty.visibility = Visibility::Project;
+    empty.context.project_id = Some(SmolStr::new(""));
+    assert!(matches!(
+        validate_draft(&onto, &empty, ceiling(Visibility::Org)),
+        Err(KernelError::MissingScope { .. })
+    ));
+
+    // The unscoped labels are unaffected.
+    for visibility in [Visibility::Private, Visibility::Org] {
+        let mut unscoped = draft("t");
+        unscoped.visibility = visibility;
+        assert!(validate_draft(&onto, &unscoped, ceiling(Visibility::Org)).is_ok());
+    }
+}
