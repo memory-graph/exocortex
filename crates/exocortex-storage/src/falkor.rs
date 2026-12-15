@@ -111,11 +111,12 @@ pub struct FalkorStorage {
 }
 
 /// D95: how many attempts a compound write that lost graph commit
-/// ordering gets before the adapter gives up with the ordering error.
-/// A lost attempt commits nothing: the ordering guard is composed before
-/// every other part, so when it refuses no later part runs and the query
-/// returns no row; a retry is safe. A stale lease and a row guard's
-/// refusal are never retried.
+/// ordering gets before the adapter gives up with the ordering error:
+/// four in all, so at most three re-reservations. A lost attempt commits
+/// nothing: the ordering guard is composed before every row part, so when
+/// it refuses no row part runs and the query returns no row; a
+/// re-reservation is safe. A stale lease and a row guard's refusal are
+/// never retried.
 pub const COMMIT_ORDERING_ATTEMPTS: usize = 4;
 
 /// D95: which guard refused a compound write that returned no row. The
@@ -128,10 +129,12 @@ enum EmptyCommit {
     /// The lease is no longer current: expired, or re-acquired (R-C3).
     StaleLease(u64),
     /// The LSN-ordering guard refused: a later reservation reached the
-    /// store first. Nothing of this attempt ran.
+    /// store first. Nothing of this attempt was written.
     LostOrdering(u64),
-    /// The ordering guard passed (or the write has none) and a later row
-    /// guard (an endpoint, an absent row) produced no row. Never retried.
+    /// Not the lease and not the ordering guard: a later row guard (an
+    /// endpoint, an absent row) produced no row, or the watermark reads
+    /// below the write's LSN, which no guarded write leaves. Named through
+    /// `into_error`; never retried.
     RowGuard,
 }
 
@@ -167,15 +170,18 @@ fn ordering_guard_lsn(parts: &[(&str, serde_json::Value)]) -> Option<u64> {
 enum BatchAttempt {
     /// The query returned its commit row.
     Committed(FencedBatchCommit),
-    /// The query returned no row: a leading guard stopped it, so no row
-    /// part ran. `ordering_lsn` is the LSN its ordering guard checked, when
+    /// The query returned no row: a guard stopped it. Which parts ran
+    /// first depends on the guard — the lease, ordering and endpoint
+    /// guards lead the row parts; the journal fragment guard follows
+    /// them. `ordering_lsn` is the LSN its ordering guard checked, when
     /// it has one.
     NoRow { ordering_lsn: Option<u64> },
 }
 
-/// D95: what a compound batch answers when its lease and ordering guards
-/// passed and a later row guard (a missing relationship endpoint) emptied
-/// it. The text the unfenced batch always answered.
+/// D95: what a compound batch answers when its ordering guard did not
+/// refuse and the query still returned no row: a missing relationship
+/// endpoint, or a trailing guard such as the journal fragment's. The text
+/// the unfenced batch has always answered for the endpoint.
 const BATCH_ROW_GUARD_REJECTED: &str = "atomic batch rejected: relationship endpoint missing";
 
 /// Encode a param value as a Cypher literal for the `CYPHER k=v` prefix the
@@ -1761,15 +1767,18 @@ impl FalkorStorage {
     /// unfenced), the watermark tells the two remaining guards apart.
     /// LSNs are unique per reservation, so a rival that reserved later and
     /// reached the store first left the watermark strictly above
-    /// `ordering_lsn`: that is an ordering loss. The ordering guard is
-    /// composed first and, when it passes, writes the watermark to the
-    /// write's own LSN, so an equal watermark means it passed and a later
-    /// row guard (a missing endpoint, an absent row) refused. Below cannot
-    /// follow a guarded write — the guard admits only a lower watermark and
-    /// then sets its own LSN — and is treated as a row guard too: it is
-    /// never retried, and the caller names it through
-    /// [`EmptyCommit::into_error`]. `ordering_lsn` is `None` for a write
-    /// with no ordering guard.
+    /// `ordering_lsn`: that is an ordering loss. The ordering guard runs
+    /// before every row part and, when it passes, writes the watermark to
+    /// the write's own LSN, so an equal watermark means it passed and a
+    /// later row guard (a missing endpoint, an absent row) refused. Below
+    /// cannot follow a guarded write — the guard admits only a lower
+    /// watermark and then sets its own LSN — and is treated as a row guard
+    /// too: it is never retried, and the caller names it through
+    /// [`EmptyCommit::into_error`]. A rival that commits between the
+    /// refusal and this read can make a row guard's refusal read as a
+    /// loss; the retry meets the row guard again, so it costs attempts,
+    /// never a wrong commit. `ordering_lsn` is `None` for a write with no
+    /// ordering guard.
     async fn classify_empty_commit(
         &self,
         lease: Option<&OwnerLease>,
@@ -2578,8 +2587,9 @@ impl FalkorStorage {
     /// D95: the ordering guard refuses whenever a concurrent writer that
     /// reserved a later LSN reaches the single-threaded store first. Such
     /// an attempt commits nothing, so the LSNs are re-reserved and the
-    /// whole write sent again, up to [`COMMIT_ORDERING_ATTEMPTS`]. A stale
-    /// lease is classified first and is never retried.
+    /// whole write sent again, up to [`COMMIT_ORDERING_ATTEMPTS`] attempts
+    /// in all. A stale lease is classified first and is never retried, and
+    /// neither is a row guard's refusal.
     #[allow(clippy::too_many_arguments)] // batch-commit options grew one at a time; each is a distinct guard
     async fn upsert_batch_inner(
         &self,
