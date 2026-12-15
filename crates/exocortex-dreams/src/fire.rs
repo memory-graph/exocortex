@@ -196,6 +196,12 @@ redis.call('RPUSH', queue, payload)
 return {memories, edges, 2}
 "#;
 
+/// D103: the earliest due time among the deferred retries, whatever order
+/// the store listed them in.
+fn earliest_due(deferred: &[(String, f64)]) -> Option<f64> {
+    deferred.iter().map(|(_, score)| *score).reduce(f64::min)
+}
+
 /// D103: how long a drain waits for a ready fire. With no deferred retry,
 /// the requested wait; with one due at `earliest`, until just past its due
 /// time, and never longer than the requested wait. Due times are whole
@@ -827,7 +833,7 @@ impl RedisFireQueue {
             .await?;
         Ok(wait_bounded_by(
             requested,
-            earliest.first().map(|(_, score)| *score),
+            earliest_due(&earliest),
             now as f64,
         ))
     }
@@ -899,6 +905,17 @@ mod tests {
             Duration::from_secs_f64(0.1),
             "a retry already due gets the shortest wait"
         );
+        let later = vec![
+            ("later".to_string(), 140.0),
+            ("sooner".to_string(), 102.0),
+            ("middle".to_string(), 120.0),
+        ];
+        assert_eq!(
+            earliest_due(&later),
+            Some(102.0),
+            "the earliest, not the first listed"
+        );
+        assert_eq!(earliest_due(&[]), None);
     }
 
     #[test]
