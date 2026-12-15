@@ -143,6 +143,15 @@ local processing = KEYS[4]
 if redis.call('HGET', counters, 'pending') ~= ARGV[1] then
     return {0, 0, 0}
 end
+-- R18-3: a failed cycle's retry increments failed_attempts below, after the
+-- fire has left processing and pending names the retry. A value that is not
+-- a number would error there and leave the fire in neither queue, so it is
+-- refused here, before the first write. A success never reads the counter
+-- (it resets it), so a success is not held back by it.
+local failed_attempts_raw = redis.call('HGET', counters, 'failed_attempts')
+if ARGV[2] == '0' and failed_attempts_raw and not tonumber(failed_attempts_raw) then
+    return redis.error_reply('Dreams failed-attempts counter is not numeric')
+end
 redis.call('LREM', processing, 1, ARGV[16])
 local memories = tonumber(redis.call('HGET', counters, 'memories') or '0')
 local edges = tonumber(redis.call('HGET', counters, 'edges') or '0')
@@ -629,6 +638,10 @@ impl RedisFireQueue {
     /// second, then two, up to thirty) rather than requeued at once; the
     /// attempt count lives in the region's counter hash, so the schedule
     /// needs no new key and survives a restart. A success resets it.
+    ///
+    /// R18-3: a failure's ack refuses a `failed_attempts` that is not a
+    /// number before it writes anything, so the fire stays in processing
+    /// and pending still names it instead of being lost between queues.
     pub async fn acknowledge(
         &mut self,
         notification: &FireMessage,

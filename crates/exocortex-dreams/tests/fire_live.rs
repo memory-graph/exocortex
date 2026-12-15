@@ -1440,3 +1440,124 @@ async fn a_failed_ack_defers_the_retry_with_a_growing_bounded_delay() {
         .await
         .unwrap();
 }
+
+/// R18-3: a failed cycle's retry increments `failed_attempts` after the
+/// fire has left `processing` and `pending` names the retry. A counter
+/// hash whose `failed_attempts` is not a number used to error at that
+/// increment, leaving the fire in neither queue while `pending` named it,
+/// so the engine's ack loop retried forever. The ack now refuses before
+/// its first write with a clear error, and the fire stays deliverable.
+#[tokio::test]
+async fn a_failed_ack_refuses_a_non_numeric_attempt_counter_before_writing() {
+    let Some((client, mut queue, key)) = isolated_queue("corrupt-attempts-org").await else {
+        return;
+    };
+    let region = RegionKey {
+        org: "corrupt-attempts-org".into(),
+        project: "corrupt-attempts-project".into(),
+        memory_type: 3,
+    };
+    reset_region_counters(&client, &region).await;
+    let trigger = DreamsTrigger {
+        memory_threshold: 1,
+        edge_threshold: u32::MAX,
+        age_floor_days: u32::MAX,
+        min_interval_hours: 0,
+    };
+    assert!(matches!(
+        queue
+            .record_write(&region, 1, 0, trigger, "writer")
+            .await
+            .unwrap(),
+        RecordWriteOutcome::Queued(_)
+    ));
+    let notification = match queue.drain(Duration::from_secs(1)).await.unwrap() {
+        DrainResult::Ready(notification) => notification,
+        other => panic!("expected the fire, got {other:?}"),
+    };
+    let mut inspect = client
+        .get_connection_manager()
+        .await
+        .expect("second Redis connection");
+    let counter_key = format!(
+        "exocortex:dreams:counters:{}",
+        serde_json::to_string(&region).unwrap()
+    );
+    let _: u64 = redis::cmd("HSET")
+        .arg(&counter_key)
+        .arg("failed_attempts")
+        .arg("not-a-number")
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+
+    let error = queue
+        .acknowledge(&notification, false, trigger, "owner")
+        .await
+        .expect_err("a non-numeric attempt counter is refused");
+    // The state matters more than the text: the refused ack wrote nothing,
+    // so the fire is exactly where the ack found it — in processing, with
+    // pending naming it — and in neither other queue.
+    let processing: Vec<String> = redis::cmd("LRANGE")
+        .arg(format!("{key}:processing"))
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+    assert_eq!(processing.len(), 1, "the fire stays in processing");
+    let pending: Option<String> = redis::cmd("HGET")
+        .arg(&counter_key)
+        .arg("pending")
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.as_deref(),
+        notification.fire_id.as_deref(),
+        "pending still names the fire"
+    );
+    let deferred: u64 = redis::cmd("ZCARD")
+        .arg(format!("{key}:deferred"))
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+    assert_eq!(deferred, 0, "nothing was deferred");
+    let ready: u64 = redis::cmd("LLEN")
+        .arg(&key)
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+    assert_eq!(ready, 0, "nothing was requeued");
+    assert!(
+        error
+            .to_string()
+            .contains("failed-attempts counter is not numeric"),
+        "the refusal names the counter, got {error}"
+    );
+
+    // An operator repairs the counter; the same ack then lands.
+    let _: u64 = redis::cmd("HDEL")
+        .arg(&counter_key)
+        .arg("failed_attempts")
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+    assert!(matches!(
+        queue
+            .acknowledge(&notification, false, trigger, "owner")
+            .await
+            .unwrap(),
+        AcknowledgeOutcome::Requeued(_)
+    ));
+    deferred_retry(&mut inspect, &key).await;
+
+    let _: u64 = redis::cmd("DEL")
+        .arg(&key)
+        .arg(format!("{key}:deferred"))
+        .arg(format!("{key}:processing"))
+        .arg(&counter_key)
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+}
