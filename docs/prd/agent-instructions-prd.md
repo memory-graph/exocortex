@@ -140,12 +140,16 @@ Full source in Appendix A of this PRD (§10).
 // crates/exocortex-client/src/tools/preflight.rs
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PreflightWrapupArgs {
-    pub session_id: String,
     pub project_id: String,
+    /// The scope a team-visible draft is written under; empty = none.
+    #[serde(default)]
+    pub team_id: String,
     pub memories: Vec<MemoryDraftInput>,
     #[serde(default)]
     pub edges: Vec<EdgeHintInput>,
 }
+
+*[D96, 2026-12-14: the tool takes `team_id`, the scope a team-visible draft is written under, on the contract `end_session` takes; it never took `session_id`.]*
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct PreflightResult {
