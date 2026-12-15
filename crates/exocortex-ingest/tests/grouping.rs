@@ -611,34 +611,6 @@ async fn near_duplicate_hint_rides_the_ack() {
         "{:?}",
         a3.similar_to
     );
-
-    // Round 12: a scope-less Project row (no principal, no requested
-    // scope) is unreadable by every principal — its title hints nobody.
-    // (Earlier same-project rows share this text, so the pin is by id.)
-    let a4 = submit(&srv, batch("dup", "b4", vec![draft("k4", "Fix", body)])).await;
-    assert_eq!(a4.rejected, 0, "{:?}", a4.rejections);
-    let scope_less = memories(&srv)
-        .await
-        .into_iter()
-        .find(|m| m.context.project_id.is_none() && m.title == body)
-        .expect("the scope-less row committed");
-    let scope_less_hex = {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        for b in scope_less.id.0 {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
-    };
-    let a5 = submit_scoped(&srv, batch("dup", "b5", vec![draft("k5", "Fix", body)])).await;
-    assert_eq!(a5.rejected, 0);
-    assert!(
-        !a5.similar_to
-            .iter()
-            .any(|h| h.existing_memory_id == scope_less_hex),
-        "the scope-less row's title never surfaces: {:?}",
-        a5.similar_to
-    );
 }
 
 /// R12: a hint discloses the prior row's TITLE to the submitting

@@ -279,10 +279,10 @@ pub struct RecentEmbedding {
 /// already read. Scoped rows hint within their scope (Private -> same
 /// author, Project -> same project, Team -> same team, mirroring
 /// `memory_visible` — the draft's own context is the submitter's scope
-/// proxy); scope-less Project/Team rows keep the D10c advisory contract
-/// (hints on legacy scope-less rows); an author-less Private row is
-/// unreadable by every principal and hints nobody. Mirrors the D5
-/// seeding narrowing — the two disclosure paths must not disagree.
+/// proxy); a scope-less Project/Team row — a legacy row from before
+/// R-T11b — and an author-less Private row are unreadable by every
+/// principal and hint nobody. Mirrors the D5 seeding narrowing — the two
+/// disclosure paths must not disagree.
 fn hint_visible(entry: &RecentEmbedding, draft: &exocortex_kernel::MemoryContext) -> bool {
     use exocortex_kernel::Visibility;
     match entry.visibility {
@@ -3248,3 +3248,7 @@ mod admission_order_tests;
 #[cfg(test)]
 #[path = "service_backlog_tests.rs"]
 mod backlog_gauge_tests;
+
+#[cfg(test)]
+#[path = "service_hint_tests.rs"]
+mod hint_visibility_tests;
