@@ -96,25 +96,28 @@ fn rel(from: &str, to: &str, kind: &str) -> RelationshipDraft {
 }
 
 fn rows() -> Vec<Row> {
+    // The drafts are PRIVATE (0): the manifest interpreter is the
+    // kernel-free SDK mirror and a BatchUnit carries no project/team, so
+    // it cannot back a scoped label (R-T11b) the way Submit requires.
     vec![
         Row {
             name: "valid",
-            unit: unit(vec![draft("k", "Fix", "a valid title", 1)], vec![]),
+            unit: unit(vec![draft("k", "Fix", "a valid title", 0)], vec![]),
             expected: None,
         },
         Row {
             name: "unknown memory type",
-            unit: unit(vec![draft("k", "NotAType", "a valid title", 1)], vec![]),
+            unit: unit(vec![draft("k", "NotAType", "a valid title", 0)], vec![]),
             expected: Some(RejectCode::UnknownMemoryType),
         },
         Row {
             name: "empty title",
-            unit: unit(vec![draft("k", "Fix", "", 1)], vec![]),
+            unit: unit(vec![draft("k", "Fix", "", 0)], vec![]),
             expected: Some(RejectCode::Unknown),
         },
         Row {
             name: "title over 200 chars",
-            unit: unit(vec![draft("k", "Fix", &"x".repeat(201), 1)], vec![]),
+            unit: unit(vec![draft("k", "Fix", &"x".repeat(201), 0)], vec![]),
             expected: Some(RejectCode::Unknown),
         },
         Row {
@@ -130,7 +133,7 @@ fn rows() -> Vec<Row> {
         Row {
             name: "unknown kind",
             unit: unit(
-                vec![draft("a", "Fix", "a valid title", 1)],
+                vec![draft("a", "Fix", "a valid title", 0)],
                 vec![rel("a", "a", "NotAKnownKind")],
             ),
             expected: Some(RejectCode::UnknownKind),
@@ -138,7 +141,7 @@ fn rows() -> Vec<Row> {
         Row {
             name: "computed-only kind asserted by a producer",
             unit: unit(
-                vec![draft("a", "Fix", "a valid title", 1)],
+                vec![draft("a", "Fix", "a valid title", 0)],
                 vec![rel("a", "a", "SimilarTo")],
             ),
             expected: Some(RejectCode::ComputedKindRejected),
@@ -147,8 +150,8 @@ fn rows() -> Vec<Row> {
             name: "invalid type triple",
             unit: unit(
                 vec![
-                    draft("a", "Problem", "a valid title", 1),
-                    draft("b", "Problem", "a valid title", 1),
+                    draft("a", "Problem", "a valid title", 0),
+                    draft("b", "Problem", "a valid title", 0),
                 ],
                 vec![rel("a", "b", "Fixes")],
             ),
@@ -159,7 +162,7 @@ fn rows() -> Vec<Row> {
 
 /// One snapshot unit row: an external batch missing its ExternalKey.
 fn missing_key_row() -> Row {
-    let mut u = unit(vec![draft("k", "Fix", "a valid title", 1)], vec![]);
+    let mut u = unit(vec![draft("k", "Fix", "a valid title", 0)], vec![]);
     u.snapshot = Some(ExternalSnapshotInfo {
         snapshot_id: "snap-1".into(),
         schema_hash: [1u8; 32].to_vec(),

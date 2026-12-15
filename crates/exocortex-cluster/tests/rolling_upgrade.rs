@@ -35,7 +35,9 @@ fn draft(key: &str) -> MemoryDraft {
         title: format!("title {key}"),
         content: "Fixed in src/auth.rs".to_string(),
         tags: vec!["auth".into()],
-        visibility: 1,
+        // Org: this suite is about fingerprints, not scope; a project
+        // row needs its project (R-T11b) and this fixture names none.
+        visibility: 3,
         valid_from: None,
         valid_until: None,
         external_key: None,

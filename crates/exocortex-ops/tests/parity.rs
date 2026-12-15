@@ -1338,11 +1338,14 @@ fn verb_entry(name: &str) -> &'static exocortex_ops::OperationEntry {
 async fn verb_ctx(onto: &Arc<exocortex_kernel::Ontology>) -> OpContext {
     // AttachRuleFinding declares min_visibility: Project — the caller must
     // be WITHIN that ceiling (KP5), so the default verb caller is
-    // Project-scoped.
+    // Project-scoped. The action writes a project-visible row, which
+    // needs its project (R-T11b): the caller sits in one.
     let (cache, _rx) = LocalCache::new(16 * 1024 * 1024);
+    let mut visibility_ctx = ops_vc("org", "alice", Visibility::Project);
+    visibility_ctx.project_ids.push("project-a".into());
     OpContext {
         ontology: Some(onto.clone()),
-        visibility_ctx: ops_vc("org", "alice", Visibility::Project),
+        visibility_ctx,
         audit_admin: false,
         storage: Arc::new(InMemoryStorage::new(onto.clone())),
         cache: Arc::new(cache),

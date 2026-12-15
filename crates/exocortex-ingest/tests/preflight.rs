@@ -56,6 +56,9 @@ async fn register(srv: &IngestServer<InMemoryStorageShim>, producer: &str) {
 /// The mixed corpus: one valid row, one unknown memory type, one
 /// visibility over the registered ceiling, one unknown kind edge, one
 /// invalid type triple edge. Every reject class a mapping author hits.
+/// The rows are PRIVATE under the project ceiling: this corpus is signed
+/// with no principal and names no project, and a project row needs its
+/// project (R-T11b).
 fn session_batch(batch_id: &str) -> IngestBatch {
     let mut b = IngestBatch {
         org_id: "org".into(),
@@ -78,7 +81,7 @@ fn session_batch(batch_id: &str) -> IngestBatch {
                 title: "Fixed login token race".into(),
                 content: "refresh() awaited before read".into(),
                 tags: vec![],
-                visibility: 1,
+                visibility: 0,
                 valid_from: None,
                 valid_until: None,
                 external_key: None,
@@ -90,7 +93,7 @@ fn session_batch(batch_id: &str) -> IngestBatch {
                 title: "unknown type row".into(),
                 content: "c".into(),
                 tags: vec![],
-                visibility: 1,
+                visibility: 0,
                 valid_from: None,
                 valid_until: None,
                 rights: None,
@@ -171,7 +174,7 @@ fn snapshot_batch(batch_id: &str) -> IngestBatch {
             title: "snapshot row without an external key".into(),
             content: "c".into(),
             tags: vec![],
-            visibility: 1,
+            visibility: 0,
             valid_from: None,
             valid_until: None,
             external_key: None,

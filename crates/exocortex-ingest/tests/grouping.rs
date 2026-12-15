@@ -37,7 +37,10 @@ fn draft(key: &str, mt: &str, title: &str) -> MemoryDraft {
         title: title.into(),
         content: format!("{title}: body in src/auth.rs"),
         tags: vec![],
-        visibility: 1,
+        // Org: the grouping tests are about sessions, not scope. A
+        // project row needs its project (R-T11b), which this fixture —
+        // no principal, no requested scope — cannot carry.
+        visibility: 3,
         valid_from: None,
         valid_until: None,
         external_key: None,

@@ -21,6 +21,9 @@ fn server() -> IngestServer<InMemoryStorage> {
     )
 }
 
+/// `vis` is a wire visibility discriminant. Tests that are not about
+/// scope pass `3` (org): their batches carry no principal and name no
+/// project, and a project or team row needs its scope (R-T11b).
 fn draft(key: &str, mt: &str, vis: i32) -> MemoryDraft {
     MemoryDraft {
         rights: None,
@@ -171,8 +174,8 @@ async fn e2e_valid_batch_accepted_with_monotonic_lsn() {
     let b = signed_batch(
         &srv,
         vec![
-            draft("k1", "Fix", 1),
-            draft("k2", "Problem", 2),
+            draft("k1", "Fix", 3),
+            draft("k2", "Problem", 3),
             draft("k3", "Solution", 3),
         ],
     );
@@ -214,7 +217,7 @@ async fn saturated_submit_capacity_emits_rate_limited_without_storage_work() {
 async fn concurrent_identical_submits_have_one_durable_winner() {
     let srv = Arc::new(server());
     registered(&srv, 3).await;
-    let b = signed_batch(&srv, vec![draft("concurrent", "Fix", 1)]);
+    let b = signed_batch(&srv, vec![draft("concurrent", "Fix", 3)]);
     let (left, right) = tokio::join!(
         srv.submit(tonic::Request::new(b.clone())),
         srv.submit(tonic::Request::new(b)),
@@ -238,7 +241,7 @@ async fn external_target_resolution_is_one_bounded_backend_read() {
     let srv = server();
     registered(&srv, 3).await;
 
-    let mut seed = signed_batch(&srv, vec![draft("target", "Problem", 1)]);
+    let mut seed = signed_batch(&srv, vec![draft("target", "Problem", 3)]);
     seed.batch_id = "target-seed".into();
     exocortex_wire::signing::prepare_batch(&[5u8; 32], &mut seed);
     assert!(srv
@@ -267,7 +270,7 @@ async fn external_target_resolution_is_one_bounded_backend_read() {
     srv.storage.take_read_counts();
 
     let memories: Vec<_> = (0..32)
-        .map(|index| draft(&format!("source-{index}"), "Fix", 1))
+        .map(|index| draft(&format!("source-{index}"), "Fix", 3))
         .collect();
     let mut batch = signed_batch(&srv, memories);
     batch.batch_id = "bounded-resolution".into();
@@ -809,7 +812,7 @@ async fn relationship_visibility_is_derived_from_narrowest_endpoint() {
 
     let srv = server();
     registered(&srv, 3).await;
-    let mut b = batch(vec![draft("fix", "Fix", 1), draft("problem", "Problem", 0)]);
+    let mut b = batch(vec![draft("fix", "Fix", 3), draft("problem", "Problem", 0)]);
     b.batch_id = "authoritative-relationship-visibility".into();
     b.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     b.relationships = vec![exocortex_wire::ingest::v1::RelationshipDraft {
@@ -859,7 +862,7 @@ async fn unknown_memory_type_rejected() {
 async fn external_batch_without_key_rejected_and_with_key_deterministic() {
     let srv = server();
     register_table_source(&srv, "session://s1", "session-wrapup");
-    let mut d = draft("k", "Fix", 1);
+    let mut d = draft("k", "Fix", 3);
     d.external_key = None;
     let mut b = batch(vec![d]);
     b.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
@@ -880,7 +883,7 @@ async fn external_batch_without_key_rejected_and_with_key_deterministic() {
         .any(|r| r.code == RejectCode::MissingExternalKey as i32));
 
     // With the key: identity is deterministic (R-T18a).
-    let mut d2 = draft("k", "Fix", 1);
+    let mut d2 = draft("k", "Fix", 3);
     d2.external_key = Some(ExternalKey {
         table_uuid: vec![1; 16],
         logical_pk: "row-1".into(),
@@ -1099,7 +1102,7 @@ async fn grpc_storage_failures_do_not_expose_backend_details() {
 async fn duplicate_batch_is_idempotent_replay() {
     let srv = server();
     registered(&srv, 3).await;
-    let b = signed_batch(&srv, vec![draft("k", "Fix", 1)]);
+    let b = signed_batch(&srv, vec![draft("k", "Fix", 3)]);
     let first = srv
         .submit(tonic::Request::new(b.clone()))
         .await
@@ -1139,11 +1142,11 @@ async fn durable_post_ingest_effects_release_admission_and_drain_once() {
     let srv = Arc::new(base.with_dreams(dreams.clone()));
     registered(&srv, 3).await;
 
-    let mut first = batch(vec![draft("first", "Fix", 1)]);
+    let mut first = batch(vec![draft("first", "Fix", 3)]);
     first.batch_id = "outbox-first".into();
     first.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     let first = sign(first, [5; 32]);
-    let mut second = batch(vec![draft("second", "Fix", 1)]);
+    let mut second = batch(vec![draft("second", "Fix", 3)]);
     second.batch_id = "outbox-second".into();
     second.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     let second = sign(second, [5; 32]);
@@ -1246,7 +1249,7 @@ async fn poison_post_ingest_effect_parks_and_later_effects_still_drain() {
     let srv = Arc::new(base.with_dreams(dreams.clone()));
     registered(&srv, 3).await;
 
-    let mut poison = batch(vec![draft("poison", "Fix", 1)]);
+    let mut poison = batch(vec![draft("poison", "Fix", 3)]);
     poison.batch_id = "0000-poison".into();
     poison.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     assert!(
@@ -1262,7 +1265,7 @@ async fn poison_post_ingest_effect_parks_and_later_effects_still_drain() {
     srv.storage
         .reject_ingest_effect_acknowledgement(poison_effect.effect_id.as_str());
 
-    let mut healthy = batch(vec![draft("healthy", "Fix", 1)]);
+    let mut healthy = batch(vec![draft("healthy", "Fix", 3)]);
     healthy.batch_id = "ffff-healthy".into();
     healthy.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     assert!(
@@ -1323,7 +1326,7 @@ async fn production_drainer_recovers_acknowledged_cleanup_after_failure() {
     let srv = Arc::new(base.with_dreams(dreams.clone()));
     registered(&srv, 3).await;
 
-    let mut submitted = batch(vec![draft("cleanup", "Fix", 1)]);
+    let mut submitted = batch(vec![draft("cleanup", "Fix", 3)]);
     submitted.batch_id = "cleanup-recovery".into();
     submitted.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     assert_eq!(
@@ -1424,7 +1427,7 @@ async fn durable_reasoning_effect_remains_pending_while_worker_queue_is_saturate
     let srv = Arc::new(base.with_reasoning(reasoning.clone()));
     registered(&srv, 3).await;
 
-    let mut submitted = signed_batch(&srv, vec![draft("durable-reasoning", "Fix", 1)]);
+    let mut submitted = signed_batch(&srv, vec![draft("durable-reasoning", "Fix", 3)]);
     submitted.batch_id = "durable-reasoning-saturation".into();
     exocortex_wire::signing::prepare_batch(&[5u8; 32], &mut submitted);
     assert!(srv
@@ -1482,7 +1485,7 @@ async fn idle_effect_drainer_backs_off_and_new_commit_wakes_it() {
         "exponential idle backoff should bound reads, observed {idle_reads}"
     );
 
-    let mut submitted = signed_batch(&srv, vec![draft("notify-wakeup", "Fix", 1)]);
+    let mut submitted = signed_batch(&srv, vec![draft("notify-wakeup", "Fix", 3)]);
     submitted.batch_id = "notify-wakeup".into();
     exocortex_wire::signing::prepare_batch(&[5u8; 32], &mut submitted);
     assert!(srv
@@ -1587,7 +1590,7 @@ async fn entities_extracted_server_side() {
 async fn stored_memories_carry_extracted_entities() {
     let srv = server();
     registered(&srv, 3).await;
-    let b = signed_batch(&srv, vec![draft("k", "Fix", 1)]);
+    let b = signed_batch(&srv, vec![draft("k", "Fix", 3)]);
     let ack = srv
         .submit(tonic::Request::new(b))
         .await
@@ -1702,7 +1705,7 @@ async fn legitimate_producer_survives_registration_flood() {
         assert!(r.is_err(), "flood call {i} rejected");
     }
     // The legitimate producer still submits.
-    let b = signed_batch(&srv, vec![draft("k", "Fix", 1)]);
+    let b = signed_batch(&srv, vec![draft("k", "Fix", 3)]);
     let ack = srv
         .submit(tonic::Request::new(b))
         .await
@@ -1818,7 +1821,9 @@ async fn admin_ceiling_caps_self_registration() {
     )))
     .await
     .unwrap();
-    let mut submitted = signed_batch(&srv, vec![draft("policy-kind", "Fix", 1)]);
+    // Private (0): under the admin Project ceiling, and this fixture
+    // names no project for a project row to land in (R-T11b).
+    let mut submitted = signed_batch(&srv, vec![draft("policy-kind", "Fix", 0)]);
     submitted.batch_id = "policy-kind".into();
     submitted.ceiling = 1;
     exocortex_wire::signing::prepare_batch(&[5u8; 32], &mut submitted);
@@ -1910,7 +1915,7 @@ async fn production_policy_selects_signing_key_by_exact_producer_identity() {
         .await
         .expect("the exact beta key is admitted");
 
-    let mut wrong_batch = batch(vec![draft("wrong-key", "Fix", 1)]);
+    let mut wrong_batch = batch(vec![draft("wrong-key", "Fix", 3)]);
     wrong_batch.source_uri = "session://beta".into();
     wrong_batch.producer_id = "producer".into();
     wrong_batch.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
@@ -1924,7 +1929,7 @@ async fn production_policy_selects_signing_key_by_exact_producer_identity() {
         .iter()
         .all(|row| row.code == RejectCode::Unauthorized as i32));
 
-    let mut exact_batch = batch(vec![draft("exact-key", "Fix", 1)]);
+    let mut exact_batch = batch(vec![draft("exact-key", "Fix", 3)]);
     exact_batch.source_uri = "session://beta".into();
     exact_batch.producer_id = "producer".into();
     exact_batch.batch_id = "exact-policy-key".into();
@@ -2063,7 +2068,7 @@ async fn session_source_stamps_session_id() {
         )))
         .await
         .unwrap();
-    let mut b = signed_batch(&srv, vec![draft("k", "Fix", 1)]);
+    let mut b = signed_batch(&srv, vec![draft("k", "Fix", 3)]);
     b.source_uri = "session://s-42".into();
     // Re-sign: the checksum and signature cover source_uri.
     exocortex_wire::signing::prepare_batch(&[5u8; 32], &mut b);
@@ -2099,7 +2104,7 @@ async fn duplicate_replay_dedup_survives_restart() {
     // Process #1: register, commit one batch.
     let srv = mk();
     registered(&srv, 3).await;
-    let b = signed_batch(&srv, vec![draft("k", "Fix", 1)]);
+    let b = signed_batch(&srv, vec![draft("k", "Fix", 3)]);
     let ack = srv
         .submit(tonic::Request::new(b.clone()))
         .await
@@ -2165,7 +2170,7 @@ async fn extraction_producers_are_stamped_distinguishably() {
     .await
     .unwrap();
 
-    let memory = draft("x", "Fix", 1);
+    let memory = draft("x", "Fix", 3);
     let b = IngestBatch {
         org_id: "org".into(),
         source_uri: "custom://llm-extractor".into(),
@@ -2239,7 +2244,7 @@ async fn saas_producers_are_stamped_distinguishably() {
     .await
     .unwrap();
 
-    let memory = draft("x", "Task", 1);
+    let memory = draft("x", "Task", 3);
     let b = IngestBatch {
         org_id: "org".into(),
         source_uri: "linear://acme".into(),
@@ -2351,7 +2356,7 @@ async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
     let srv = Arc::new(base.with_dreams(dreams.clone()));
     registered(&srv, 3).await;
 
-    let mut flaky = batch(vec![draft("flaky", "Fix", 1)]);
+    let mut flaky = batch(vec![draft("flaky", "Fix", 3)]);
     flaky.batch_id = "0000-flaky".into();
     flaky.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     assert!(
@@ -2370,7 +2375,7 @@ async fn transient_delivery_failures_are_retried_and_do_not_park_the_effect() {
         std::time::Instant::now() + OUTAGE,
     );
 
-    let mut healthy = batch(vec![draft("healthy", "Fix", 1)]);
+    let mut healthy = batch(vec![draft("healthy", "Fix", 3)]);
     healthy.batch_id = "ffff-healthy".into();
     healthy.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
     assert!(
@@ -2493,9 +2498,9 @@ async fn a_batch_the_seam_refuses_is_answered_row_by_row_and_leaves_no_effect() 
     let srv = Arc::new(server());
     registered(&srv, 3).await;
     let mut wide = batch(vec![
-        draft("wide-a", "Fix", 1),
-        draft("wide-b", "Fix", 1),
-        draft("wide-c", "Fix", 1),
+        draft("wide-a", "Fix", 3),
+        draft("wide-b", "Fix", 3),
+        draft("wide-c", "Fix", 3),
     ]);
     wide.batch_id = "0000-wide".into();
     wide.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();

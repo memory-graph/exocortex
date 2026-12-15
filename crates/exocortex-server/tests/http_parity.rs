@@ -968,8 +968,12 @@ async fn pack_verbs_answer_identically_over_http_and_the_registry() {
     storage.upsert_memory(&loan).await.unwrap();
     storage.upsert_memory(&rule).await.unwrap();
 
+    // The Project-scoped principal sits in a project: `AttachRuleFinding`
+    // writes a project-visible row, which needs its project (R-T11b).
+    let mut visibility_ctx = ops_vc("org", "alice", Visibility::Project);
+    visibility_ctx.project_ids.push("project-a".into());
     let ctx = Arc::new(OpContext {
-        visibility_ctx: ops_vc("org", "alice", Visibility::Project),
+        visibility_ctx,
         audit_admin: false,
         storage: storage.clone() as Arc<dyn exocortex_storage::Storage>,
         cache: Arc::new(cache),
