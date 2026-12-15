@@ -1190,6 +1190,7 @@ async fn counters_and_failed_cycle_survive_standalone_queue_restarts() {
         other => panic!("expected recovered in-flight fire, got {other:?}"),
     };
     assert_eq!(recovered.fire_id, fire_id);
+    let acked_at = chrono::Utc::now().timestamp();
     assert!(matches!(
         third_process
             .acknowledge(&recovered, false, trigger, "standalone")
@@ -1201,6 +1202,14 @@ async fn counters_and_failed_cycle_survive_standalone_queue_restarts() {
     // later process finds it in the deferred set, not on the ready queue.
     let mut inspect = client.get_connection_manager().await.unwrap();
     let (_, due) = deferred_retry(&mut inspect, &key).await;
+    // R18-10: the deferral is pinned from its score — a first failure's
+    // retry is due one to two whole seconds after the ack — so the
+    // property holds however fast or slow the restart leg runs.
+    assert!(
+        (2..=3).contains(&(due - acked_at)),
+        "the first retry is deferred by about a second: due {}s after the ack",
+        due - acked_at
+    );
     drop(third_process);
 
     let fourth_connection = client.get_connection_manager().await.unwrap();
@@ -1211,16 +1220,22 @@ async fn counters_and_failed_cycle_survive_standalone_queue_restarts() {
         key.clone(),
     );
     let left = due as f64 - chrono::Utc::now().timestamp() as f64;
-    if left > 0.5 {
-        assert_eq!(
-            fourth_process
-                .drain(Duration::from_millis(200))
-                .await
-                .unwrap(),
-            DrainResult::TimedOut,
-            "D95: the retry is not delivered before its deferral is due"
-        );
-    }
+    // R18-10: this check used to be skipped silently whenever less than
+    // about half a second of the deferral was left, so a slow restart leg
+    // passed without checking anything. Too little time left is a failure
+    // that names the cause, not a skip.
+    assert!(
+        left > 0.5,
+        "too little of the deferral is left ({left}s) for the drain to prove the retry waits"
+    );
+    assert_eq!(
+        fourth_process
+            .drain(Duration::from_millis(200))
+            .await
+            .unwrap(),
+        DrainResult::TimedOut,
+        "D95: the retry is not delivered before its deferral is due"
+    );
     wait_until_due(due).await;
     let retry = match fourth_process.drain(Duration::from_secs(1)).await.unwrap() {
         DrainResult::Ready(notification) => notification,
