@@ -1803,11 +1803,14 @@ impl FalkorStorage {
     }
 
     /// D95: count and log one re-reserved attempt, so the live log names
-    /// the ordering guard instead of a stale lease.
+    /// the ordering guard instead of a stale lease. It is logged at WARN
+    /// because the node's default filter is WARN (R18-13): the retry is
+    /// rare and bounded, and an operator greps for it next to the
+    /// stale-lease lines it replaced.
     fn note_ordering_retry(&self, writer: &str, lsn: u64, attempt: usize) {
         #[cfg(feature = "integration")]
         self.ordering_retries.fetch_add(1, Ordering::Relaxed);
-        tracing::info!(
+        tracing::warn!(
             writer,
             lsn,
             attempt,
