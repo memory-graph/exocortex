@@ -119,8 +119,9 @@ pub struct FalkorStorage {
 /// four in all, so at most three re-reservations. A lost attempt commits
 /// nothing: the ordering guard is composed before every row part, so when
 /// it refuses no row part runs and the query returns no row; a
-/// re-reservation is safe. A stale lease and a row guard's refusal are
-/// never retried.
+/// re-reservation is safe. A keyed batch writes its marker first (D100);
+/// the attempt that wrote it gives it back before the retry. A stale lease
+/// and a row guard's refusal are never retried.
 pub const COMMIT_ORDERING_ATTEMPTS: usize = 4;
 
 /// D95: which guard refused a compound write that returned no row. The
@@ -2615,6 +2616,14 @@ impl FalkorStorage {
     /// refusal is named from the store (`cycle_journal_refuses_cycle`), so
     /// the cycle learns that the region's journal is another cycle's, not
     /// that an endpoint is missing.
+    ///
+    /// D100: a keyed batch (an import, the reasoning write-back) is
+    /// classified like the others and retried on an ordering loss. It used
+    /// to answer an empty result unclassified, so a write that merely lost
+    /// ordering was refused and left to its caller's later delivery. Every
+    /// other verdict — a stale lease, a row guard, an ordering loss out of
+    /// attempts — is still the empty result `upsert_batch_once` reads
+    /// itself (R15-8).
     #[allow(clippy::too_many_arguments)] // batch-commit options grew one at a time; each is a distinct guard
     async fn upsert_batch_inner(
         &self,
@@ -2644,16 +2653,36 @@ impl FalkorStorage {
             {
                 BatchAttempt::Committed(committed) => return Ok(Some(committed)),
                 BatchAttempt::NoRow { ordering_lsn } => {
-                    if import_key.is_some() {
-                        // The keyed import path reads an empty result itself.
-                        return Ok(None);
-                    }
                     let verdict = self.classify_empty_commit(lease, ordering_lsn).await?;
-                    if let EmptyCommit::LostOrdering(lsn) = verdict {
-                        if attempt < COMMIT_ORDERING_ATTEMPTS {
-                            self.note_ordering_retry("upsert_batch", lsn, attempt);
-                            continue;
+                    let retry = match verdict {
+                        EmptyCommit::LostOrdering(lsn) if attempt < COMMIT_ORDERING_ATTEMPTS => {
+                            Some(lsn)
                         }
+                        _ => None,
+                    };
+                    if let Some(lsn) = retry {
+                        // D100: a keyed attempt writes its marker before the
+                        // ordering guard refuses it, and the retry's marker
+                        // guard would read that as a replay. The attempt
+                        // that wrote the marker gives it back (the same
+                        // release `upsert_batch_once` runs on a refusal);
+                        // when it is not this claim's to give back, the
+                        // caller reads the empty result as before.
+                        let keyed_marker_released = match import_key.zip(publication_claim_token) {
+                            Some((key, token)) => {
+                                self.release_uncommitted_keyed_marker(key, token).await?
+                            }
+                            None => true,
+                        };
+                        if !keyed_marker_released {
+                            return Ok(None);
+                        }
+                        self.note_ordering_retry("upsert_batch", lsn, attempt);
+                        continue;
+                    }
+                    if import_key.is_some() {
+                        // The keyed path reads an empty result itself (R15-8).
+                        return Ok(None);
                     }
                     let refusal = match (verdict, journal, lease) {
                         (EmptyCommit::RowGuard, Some((_, cycle_id)), Some(lease)) => {
@@ -2665,6 +2694,28 @@ impl FalkorStorage {
                 }
             }
         }
+    }
+
+    /// R15-8: give back the marker a keyed attempt wrote before a store
+    /// guard stopped its row bodies, so the next attempt can commit.
+    /// Answers whether this claim token owned it: a marker another worker
+    /// applied is not this attempt's to release.
+    async fn release_uncommitted_keyed_marker(
+        &self,
+        operation_key: &str,
+        claim_token: &str,
+    ) -> Result<bool, StorageError> {
+        let released = self
+            .run_template(
+                "governed_import_release_uncommitted",
+                &serde_json::json!({
+                    "operation_key": operation_key,
+                    "claim_token": claim_token,
+                }),
+                false,
+            )
+            .await?;
+        Ok(!released.is_empty())
     }
 
     /// D99: a journaled batch that returned no row under a current lease
@@ -3398,16 +3449,9 @@ impl Storage for FalkorStorage {
             // the batch after its marker was written. Reading that as a
             // replay would settle the caller's pass over rows never written.
             let released = self
-                .run_template(
-                    "governed_import_release_uncommitted",
-                    &serde_json::json!({
-                        "operation_key": operation_key,
-                        "claim_token": claim_token,
-                    }),
-                    false,
-                )
+                .release_uncommitted_keyed_marker(operation_key, &claim_token)
                 .await?;
-            if !released.is_empty() {
+            if released {
                 return Err(StorageError::Backend(format!(
                     "idempotent batch {operation_key} was refused by a store guard; nothing committed"
                 )));

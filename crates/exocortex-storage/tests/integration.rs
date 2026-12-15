@@ -4620,58 +4620,27 @@ itest!(repeated_reads_reuse_the_graphs_schema_cache, {
 });
 
 // A keyed commit writes its marker before its row bodies. When a store
-// guard then stops every row (here the LSN order: a higher LSN committed
-// first), the call must not read as a replay: the rows were never written.
+// guard then stops every row (here the endpoint guard: a relationship to an
+// endpoint that does not exist), the call must not read as a replay: the
+// rows were never written. An ordering loss is no longer that guard: D100
+// retries it and commits, which fencing_live's keyed tests pin.
 itest!(
     a_keyed_commit_a_store_guard_stops_does_not_read_as_applied,
     {
-        let a = Arc::new(connect("keyed-guard-a").await);
-        let url = falkor_url().unwrap();
-        let b = FalkorStorage::connect(
-            FalkorConfig {
-                falkor_url: url.clone(),
-                redis_url: std::env::var("REDIS_URL")
-                    .unwrap_or_else(|_| url.replacen("falkor://", "redis://", 1)),
-                graph_name: a.graph_name_clone(),
-                org_id: "test-org".into(),
-                node_id: "keyed-guard-b".into(),
-            },
-            ontology(),
-        )
-        .await
-        .unwrap();
+        let a = connect("keyed-guard-a").await;
         let kind = ontology().kind_id("RelatedTo").expect("pack kind");
         let from = mem("keyed-guard-from", 3, Visibility::Org);
         let to = mem("keyed-guard-to", 3, Visibility::Org);
-        b.upsert_batch(&[from.clone(), to.clone()], &[])
+        a.upsert_batch(&[from.clone()], &[])
             .await
-            .expect("seed endpoints");
+            .expect("seed one endpoint");
         let rows: Vec<Relationship> = (0..3)
             .map(|index| numbered_rel(from.id, to.id, kind, index))
             .collect();
         let ids: Vec<RelationshipId> = rows.iter().map(|row| row.id).collect();
         let key = "reasoning:guard-stopped";
 
-        a.pause_next_lsn_for_testing();
-        let stopped = {
-            let (a, rows) = (a.clone(), rows.clone());
-            tokio::spawn(async move { a.upsert_batch_once(key, &[], &rows).await })
-        };
-        tokio::time::timeout(
-            scaled(StdDuration::from_secs(10)),
-            a.wait_for_paused_lsn_for_testing(),
-        )
-        .await
-        .unwrap_or_else(|elapsed| {
-            panic!("the keyed commit allocates its LSN before its marker: {elapsed:?}; load averages {}", load_averages())
-        });
-        let higher = mem("keyed-guard-higher", 3, Visibility::Org);
-        b.upsert_memory(&higher)
-            .await
-            .expect("a higher LSN commits");
-        a.release_paused_lsn_for_testing();
-
-        let refused = stopped.await.unwrap();
+        let refused = a.upsert_batch_once(key, &[], &rows).await;
         assert!(
             matches!(
                 refused.as_ref().err(),
@@ -4687,6 +4656,7 @@ itest!(
             a.get_relationships(&ids).await.unwrap().is_empty(),
             "nothing was committed"
         );
+        a.upsert_memory(&to).await.expect("the endpoint arrives");
         assert!(
             a.upsert_batch_once(key, &[], &rows).await.unwrap(),
             "the next attempt commits"

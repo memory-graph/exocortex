@@ -1921,3 +1921,229 @@ async fn a_stale_lease_completing_the_journal_is_fenced_not_a_journal_refusal() 
     );
     s.release_lease(current).await.unwrap();
 }
+
+// ---- D100: the keyed path classifies and retries an ordering loss ----
+
+/// The reasoning write-back's keying (D82): a derived chunk is keyed by
+/// its run, and the pass settles under its own key once every commit is in.
+fn write_back_key(effect_id: &str, run: &[RelationshipId]) -> String {
+    format!(
+        "reasoning:{effect_id}:wb:{}",
+        RelationshipId::derive_run(run).to_hex()
+    )
+}
+
+/// D100: the keyed path used to answer an empty result unclassified, so a
+/// keyed batch that lost commit ordering to a concurrent write was refused
+/// by its own marker's release path and left to the effect drainer's next
+/// delivery — the reasoning write-back's first delivery in every release
+/// check's log. It now commits on its retry: one row, one assertion row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_batch_that_lost_commit_ordering_commits_on_its_retry() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_keyed_batch_that_lost_commit_ordering_commits_on_its_retry: FALKOR_URL not set"
+        );
+        return;
+    }
+    let s = Arc::new(falkor("keyed_ordering").await);
+    let from = mem(61);
+    let to = mem(62);
+    s.upsert_batch(&[from.clone(), to.clone()], &[])
+        .await
+        .unwrap();
+    let edge = rel(from.id, to.id);
+    let ids = [edge.id];
+    let key = write_back_key("d100-ordering", &ids);
+
+    s.pause_next_lsn_for_testing();
+    let writer = {
+        let (s, edge, key) = (s.clone(), edge.clone(), key.clone());
+        tokio::spawn(async move { s.upsert_batch_once(&key, &[], &[edge]).await })
+    };
+    wait_for_paused_reservation(&s).await;
+    let rival = s
+        .upsert_batch(&[mem(63)], &[])
+        .await
+        .expect("a concurrent write takes the ordering");
+    s.release_paused_lsn_for_testing();
+
+    let committed = writer
+        .await
+        .expect("the paused write joins")
+        .expect("a keyed batch that lost ordering commits on its retry");
+    assert!(committed, "this delivery wrote the rows");
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        1,
+        "the ordering guard refused exactly the first attempt"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        4,
+        "the seed batch, the refused attempt, its one retry, and the rival's own batch (R18-5)"
+    );
+    let stored = s.get_relationships(&ids).await.unwrap();
+    assert_eq!(stored.len(), 1, "the relationship row landed");
+    assert!(
+        stored[0].lsn.value > rival[0].lsn,
+        "the retry re-reserved a later LSN"
+    );
+    assert_eq!(
+        relationship_assertion_counts(&s, &ids).await,
+        [1],
+        "one assertion row from one commit"
+    );
+    // The marker is applied and its publication settled: a replay answers
+    // false and appends nothing.
+    assert!(
+        !s.upsert_batch_once(&key, &[], &[]).await.unwrap(),
+        "a replay of the applied key is a no-op"
+    );
+    assert_eq!(relationship_assertion_counts(&s, &ids).await, [1]);
+    assert_eq!(
+        one_count(
+            &s,
+            "integration_idempotent_publication_payload_count",
+            serde_json::json!({ "operation_key": key })
+        )
+        .await,
+        0,
+        "the publication completed and released its payload"
+    );
+}
+
+/// D100: every other keyed verdict is still the empty result
+/// `upsert_batch_once` reads itself (R15-8). A keyed batch refused by the
+/// endpoint guard answers the store-guard refusal, sent once, with nothing
+/// written; the refused attempt gives its marker back, so the same key
+/// commits on the next delivery and a replay then settles as applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_batch_refused_by_a_row_guard_keeps_the_refusal_its_caller_reads() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_keyed_batch_refused_by_a_row_guard_keeps_the_refusal_its_caller_reads: FALKOR_URL not set"
+        );
+        return;
+    }
+    let s = falkor("keyed_row_guard").await;
+    let staged = mem(64);
+    let mut endpoint = mem(65);
+    let missing = MemoryId::new_v7();
+    endpoint.id = missing;
+    let key = write_back_key("d100-row-guard", &[]);
+    let error = s
+        .upsert_batch_once(&key, &[staged.clone()], &[rel(staged.id, missing)])
+        .await
+        .expect_err("a relationship to a missing endpoint refuses the keyed batch");
+    let refused = format!("idempotent batch {key} was refused by a store guard; nothing committed");
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if *detail == refused),
+        "the R15-8 refusal, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a row guard's refusal is never retried"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        1,
+        "the refused batch was sent exactly once (R18-5)"
+    );
+    assert!(
+        s.get_memory(&staged.id).await.unwrap().is_none(),
+        "nothing from the refused batch landed"
+    );
+    assert_eq!(assertion_count(&s, &staged.id).await, 0);
+    // The refused attempt gave its marker back: the next delivery of the
+    // same key commits once the endpoint exists.
+    s.upsert_batch(&[endpoint], &[]).await.unwrap();
+    assert!(
+        s.upsert_batch_once(&key, &[staged.clone()], &[rel(staged.id, missing)])
+            .await
+            .unwrap(),
+        "the next delivery commits"
+    );
+    assert_eq!(
+        assertion_count(&s, &staged.id).await,
+        1,
+        "one row from one commit"
+    );
+    assert!(
+        !s.upsert_batch_once(&key, &[], &[]).await.unwrap(),
+        "and a replay settles as applied"
+    );
+    assert_eq!(assertion_count(&s, &staged.id).await, 1);
+}
+
+/// D100: the keyed retry is bounded like the others. Overtaken on every
+/// attempt, the keyed batch answers the refusal its caller reads — never
+/// the raw ordering error — and nothing landed. The last attempt's marker
+/// went back with that refusal, so the next delivery commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_batch_overtaken_on_every_attempt_keeps_the_refusal_its_caller_reads() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_keyed_batch_overtaken_on_every_attempt_keeps_the_refusal_its_caller_reads: FALKOR_URL not set"
+        );
+        return;
+    }
+    let s = Arc::new(falkor("keyed_exhausted").await);
+    let probe = mem(66);
+    let key = write_back_key("d100-exhausted", &[]);
+    s.pause_next_lsn_for_testing();
+    let writer = {
+        let (s, probe, key) = (s.clone(), probe.clone(), key.clone());
+        tokio::spawn(async move { s.upsert_batch_once(&key, &[probe], &[]).await })
+    };
+    // Four literal rivals and three literal retries (R18-8).
+    for overtaken in 0..4 {
+        wait_for_paused_reservation(&s).await;
+        s.upsert_batch(&[mem(90 + overtaken as u8)], &[])
+            .await
+            .expect("a concurrent write takes the ordering");
+        if overtaken + 1 < 4 {
+            // Arm the next pause before releasing, so the retry's own
+            // reservation pauses too.
+            s.pause_next_lsn_for_testing();
+        }
+        s.release_paused_lsn_for_testing();
+    }
+    let error = writer
+        .await
+        .expect("the paused write joins")
+        .expect_err("overtaken on every attempt");
+    let refused = format!("idempotent batch {key} was refused by a store guard; nothing committed");
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if *detail == refused),
+        "the R15-8 refusal after the bound, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        3,
+        "every attempt but the last was retried"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        8,
+        "four attempts of the batch and four rival batches (R18-5)"
+    );
+    assert!(
+        s.get_memory(&probe.id).await.unwrap().is_none(),
+        "no attempt committed"
+    );
+    assert_eq!(assertion_count(&s, &probe.id).await, 0);
+    // With the store quiet again, the next delivery of the same key commits.
+    assert!(
+        s.upsert_batch_once(&key, &[probe.clone()], &[])
+            .await
+            .expect("the next delivery commits"),
+        "the refused deliveries gave their markers back"
+    );
+    assert_eq!(
+        assertion_count(&s, &probe.id).await,
+        1,
+        "one row from one commit"
+    );
+}

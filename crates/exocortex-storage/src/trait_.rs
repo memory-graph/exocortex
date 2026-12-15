@@ -100,6 +100,8 @@ pub trait Storage: Send + Sync + 'static {
     ) -> crate::Result<Vec<CommitRecord>>;
     /// Atomically apply a batch at most once for a stable operation key.
     /// Replays append no temporal assertions and publish no invalidations.
+    /// An attempt that lost graph commit ordering is retried by the
+    /// adapter before this answers (D100), like every other compound write.
     async fn upsert_batch_once(
         &self,
         operation_key: &str,
