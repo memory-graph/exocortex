@@ -1243,3 +1243,86 @@ async fn preflight_wrapup_verifies_a_batch_scope_edge_target_over_http() {
         .expect("typed surface");
     assert_eq!(typed, over_http, "byte-identical across surfaces");
 }
+
+/// R18-12 over HTTP: `AttachRuleFinding` under a Project-ceiling caller with
+/// no `project_ids` is refused with the R-T11b text on the wire, exactly
+/// as the typed handler answers it, and nothing commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_verb_refuses_a_caller_with_no_project_over_http() {
+    use exocortex_storage::Storage as _;
+
+    let onto = Arc::new(
+        exocortex_kernel::Ontology::from_packs(vec![
+            exocortex_pack_dev_v1::pack_def(),
+            exocortex_pack_mortgage_v1::pack_def(),
+        ])
+        .unwrap(),
+    );
+    let storage = Arc::new(InMemoryStorage::new(onto.clone()));
+    let (cache, _writer) = LocalCache::new(16 * 1024 * 1024);
+    // A Project ceiling, but no project: the finding has nowhere to sit.
+    let ctx = Arc::new(OpContext {
+        visibility_ctx: ops_vc("org", "alice", Visibility::Project),
+        audit_admin: false,
+        storage: storage.clone() as Arc<dyn exocortex_storage::Storage>,
+        cache: Arc::new(cache),
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(5),
+        ontology: Some(onto),
+        ingest_preflight: None,
+        embedding_reindex: None,
+    });
+    let principals = Arc::new(
+        exocortex_server::principal::PrincipalRegistry::single_with_audit_admin(
+            "test-only-pack-scope-bearer-token-000".into(),
+            ctx.visibility_ctx.clone(),
+            true,
+        )
+        .unwrap(),
+    );
+    let bind = HttpBind::with_principals(ctx.clone(), principals);
+    let app = bind.router(None);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let input = serde_json::json!({
+        "loan": "0".repeat(32),
+        "rule": "0".repeat(32),
+        "finding_title": "x",
+        "finding_content": "y",
+    });
+    let entry = entries()
+        .into_iter()
+        .find(|e| e.name == "exocortex-pack-mortgage-v1.AttachRuleFinding")
+        .expect("AttachRuleFinding registered");
+    let typed = match (entry.handler)(entry, &ctx, input.clone()).await {
+        Err(exocortex_ops::OpError::BadInput(message)) => message,
+        other => panic!("the typed surface refuses the scope-less caller, got {other:?}"),
+    };
+    let (status, body, raw) = http(
+        addr,
+        "POST",
+        entry.http_path,
+        Some("test-only-pack-scope-bearer-token-000"),
+        Some(&input),
+    )
+    .await;
+    assert_eq!(status, 400, "{raw}");
+    assert_eq!(
+        body["error"].as_str(),
+        Some(typed.as_str()),
+        "the wire answers the typed handler's refusal"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("visibility project needs its project")),
+        "the missing scope is named, got {body}"
+    );
+    assert!(
+        storage.audit_range("org", 0, 10).await.unwrap().is_empty(),
+        "nothing committed"
+    );
+}

@@ -1554,6 +1554,47 @@ async fn pack_action_ceiling_is_framework_enforced() {
     let _ = ctx;
 }
 
+/// R18-12: the verb's product is project-visible, so a Project-ceiling
+/// caller with no `project_ids` has no project to seat the row in; the
+/// draft validator refuses it under R-T11b, naming the scope, and nothing
+/// commits. This is the refusal that made the D96 sweep seat the verb's
+/// default caller in a project.
+#[tokio::test]
+async fn pack_action_refuses_a_caller_with_no_project_for_a_project_row() {
+    let onto = composed_ontology();
+    let mut ctx = verb_ctx(&onto).await;
+    ctx.visibility_ctx.project_ids.clear();
+    let entry = verb_entry("exocortex-pack-mortgage-v1.AttachRuleFinding");
+    let error = (entry.handler)(
+        entry,
+        &ctx,
+        serde_json::json!({
+            "loan": "0".repeat(32),
+            "rule": "0".repeat(32),
+            "finding_title": "x",
+            "finding_content": "y",
+        }),
+    )
+    .await
+    .expect_err("a project-visible finding needs the caller's project");
+    assert!(
+        matches!(
+            &error,
+            exocortex_ops::OpError::BadInput(message)
+                if message.contains("visibility project needs its project")
+        ),
+        "the missing scope is named, got {error}"
+    );
+    assert!(
+        ctx.storage
+            .audit_range("org", 0, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing committed"
+    );
+}
+
 #[tokio::test]
 async fn pack_function_dispatches_through_scheme() {
     let onto = composed_ontology();
