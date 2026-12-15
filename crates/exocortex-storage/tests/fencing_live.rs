@@ -982,6 +982,11 @@ async fn a_dreams_write_that_lost_commit_ordering_is_retried_under_its_lease() {
         1,
         "the ordering guard refused exactly the first attempt"
     );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        3,
+        "the refused attempt, its one retry, and the rival's own batch (R18-5)"
+    );
     let lsn = committed.records[0].lsn;
     assert!(lsn > rival[0].lsn, "the retry re-reserved a later LSN");
     // The lease was current through the refusal: its holder still renews it.
@@ -1161,6 +1166,14 @@ async fn a_stale_lease_is_never_retried_for_a_lost_ordering() {
         0,
         "a stale lease is never retried"
     );
+    // R18-5: counted per attempt, whatever the verdict — the retry counter
+    // above only moves on the ordering branch, so a retried stale verdict
+    // never showed in it. The rival's own unfenced batch counts too.
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        2,
+        "the stale write was sent exactly once (and the rival's batch once)"
+    );
     assert!(s.get_memory(&probe.id).await.unwrap().is_none());
     s.release_lease(current).await.unwrap();
 }
@@ -1338,6 +1351,11 @@ async fn an_unfenced_batch_refused_by_a_row_guard_is_not_retried_as_an_ordering_
         0,
         "a row guard's refusal is never retried"
     );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        1,
+        "the refused batch was sent exactly once (R18-5)"
+    );
     assert!(
         s.get_memory(&staged.id).await.unwrap().is_none(),
         "nothing from the refused batch landed"
@@ -1373,6 +1391,11 @@ async fn a_fenced_batch_refused_by_a_row_guard_under_a_current_lease_is_named_no
         s.take_ordering_retries_for_testing(),
         0,
         "a row guard's refusal is never retried"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        1,
+        "the refused batch was sent exactly once (R18-5)"
     );
     let watermark = s.graph_committed_lsn_for_testing().await.unwrap();
     assert_eq!(
@@ -1421,10 +1444,179 @@ async fn a_fenced_delete_of_an_absent_row_is_named_not_retried() {
         0,
         "a row guard's refusal is never retried"
     );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        1,
+        "the refused delete was sent exactly once (R18-5)"
+    );
     assert!(s.get_memory(&absent).await.unwrap().is_none());
     assert_eq!(assertion_count(&s, &absent).await, 0);
     s.renew_lease(&lease)
         .await
         .expect("the lease was never stale");
     s.release_lease(lease).await.unwrap();
+}
+
+// ---- R18-6: the other retrying fenced writes, and the stale journal completion ----
+
+/// R18-6: the fenced discovery write carries the ordering guard inline, so
+/// a write that lands between its reservation and its query is re-reserved
+/// and sent again under the current lease, and the discovery is durable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_discovery_write_that_lost_commit_ordering_is_retried() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_fenced_discovery_write_that_lost_commit_ordering_is_retried: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("ordering_discovery").await;
+    let record = DiscoveryRecord {
+        discovery_id: "ordering-discovery".into(),
+        region: RegionKey {
+            org: "org".into(),
+            project: "ordering".into(),
+            memory_type: 3,
+        },
+        from: MemoryId([0x41; 16]),
+        to: MemoryId([0x42; 16]),
+        discovery_type: "transitive".into(),
+        quality: 0.6,
+        via_types: [1, 2],
+        discovery_cycle_id: "ordering-cycle".into(),
+        discovered_at: Utc::now(),
+    };
+    s.pause_next_lsn_for_testing();
+    let writer = {
+        let (s, lease, record) = (s.clone(), lease.clone(), record.clone());
+        tokio::spawn(async move { s.store_discovery_fenced(&record, &lease).await })
+    };
+    wait_for_paused_reservation(&s).await;
+    s.upsert_batch(&[mem(95)], &[])
+        .await
+        .expect("a concurrent write takes the ordering");
+    s.release_paused_lsn_for_testing();
+
+    writer
+        .await
+        .expect("the paused write joins")
+        .expect("a fenced discovery write that lost ordering commits on its retry");
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        1,
+        "the ordering guard refused exactly the first attempt"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        3,
+        "the refused attempt, its one retry, and the rival's own batch"
+    );
+    assert_eq!(
+        s.get_discovery("ordering-discovery").await.unwrap(),
+        Some(record),
+        "the discovery is durable exactly as proposed"
+    );
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    s.release_lease(lease).await.unwrap();
+}
+
+/// R18-6: the fenced delete re-reserves and resends the delete when a
+/// write lands between its reservation and its query, and the row is
+/// tombstoned exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_delete_that_lost_commit_ordering_is_retried() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_fenced_delete_that_lost_commit_ordering_is_retried: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("ordering_delete").await;
+    let victim = mem(96);
+    s.upsert_batch(&[victim.clone()], &[]).await.unwrap();
+    assert_eq!(assertion_count(&s, &victim.id).await, 1, "the seed version");
+    s.pause_next_lsn_for_testing();
+    let writer = {
+        let (s, lease, id) = (s.clone(), lease.clone(), victim.id);
+        tokio::spawn(async move { s.delete_memory_fenced(&id, &lease).await })
+    };
+    wait_for_paused_reservation(&s).await;
+    s.upsert_batch(&[mem(97)], &[])
+        .await
+        .expect("a concurrent write takes the ordering");
+    s.release_paused_lsn_for_testing();
+
+    let record = writer
+        .await
+        .expect("the paused write joins")
+        .expect("a fenced delete that lost ordering commits on its retry");
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        1,
+        "the ordering guard refused exactly the first attempt"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        4,
+        "the refused attempt, its one retry, the seed batch and the rival's"
+    );
+    let deleted = s
+        .get_memory(&victim.id)
+        .await
+        .unwrap()
+        .expect("the tombstoned row is still readable history");
+    assert!(deleted.valid_until.is_some(), "the row is tombstoned");
+    assert_eq!(
+        deleted.lsn.value, record.lsn,
+        "by the committed attempt alone"
+    );
+    assert_eq!(
+        assertion_count(&s, &victim.id).await,
+        2,
+        "the seed and exactly one tombstone"
+    );
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    s.release_lease(lease).await.unwrap();
+}
+
+/// R18-6: the journal completion has no ordering guard, so under a lease
+/// that lost its epoch its empty result is `FencedWriteRejected` — never
+/// the journal-guard text a current lease answers, and never retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_lease_completing_the_journal_is_fenced_not_a_journal_refusal() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_stale_lease_completing_the_journal_is_fenced_not_a_journal_refusal: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, stale) = ordering_graph("journal_stale").await;
+    // Re-election: release, then a new epoch acquires.
+    s.release_lease(stale.clone()).await.unwrap();
+    let current = s
+        .acquire_lease(&stale.key, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(current.epoch > stale.epoch);
+    let error = s
+        .complete_cycle_journal_fenced("never-journaled", &stale)
+        .await
+        .expect_err("a stale lease is rejected");
+    assert!(
+        matches!(
+            error,
+            StorageError::FencedWriteRejected { lease_epoch } if lease_epoch == stale.epoch
+        ),
+        "a stale lease stays a fencing rejection, got {error:?}"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        0,
+        "the journal completion is never retried"
+    );
+    s.release_lease(current).await.unwrap();
 }

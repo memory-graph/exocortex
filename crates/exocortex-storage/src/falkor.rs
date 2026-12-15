@@ -108,6 +108,10 @@ pub struct FalkorStorage {
     /// value a compound write's ordering guard checks.
     #[cfg(feature = "integration")]
     last_reserved_lsn: AtomicU64,
+    /// Every attempt of a retrying compound write (integration tests
+    /// only), counted whatever its verdict (R18-5).
+    #[cfg(feature = "integration")]
+    write_attempts: AtomicU64,
 }
 
 /// D95: how many attempts a compound write that lost graph commit
@@ -911,6 +915,8 @@ impl FalkorStorage {
             ordering_retries: AtomicU64::new(0),
             #[cfg(feature = "integration")]
             last_reserved_lsn: AtomicU64::new(0),
+            #[cfg(feature = "integration")]
+            write_attempts: AtomicU64::new(0),
         };
         let graphs = this
             .client
@@ -1811,6 +1817,15 @@ impl FalkorStorage {
         })
     }
 
+    /// R18-5: count one attempt of a retrying write, whatever its verdict,
+    /// so a test can prove a refusal was sent once and not retried — the
+    /// ordering-retry counter only moves on the ordering branch, so a
+    /// retried stale-lease verdict used to be invisible to it.
+    fn note_write_attempt(&self) {
+        #[cfg(feature = "integration")]
+        self.write_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// D95: count and log one re-reserved attempt, so the live log names
     /// the ordering guard instead of a stale lease. It is logged at WARN
     /// because the node's default filter is WARN (R18-13): the retry is
@@ -2604,6 +2619,7 @@ impl FalkorStorage {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
+            self.note_write_attempt();
             match self
                 .upsert_batch_attempt(
                     ms,
@@ -4015,6 +4031,7 @@ impl Storage for FalkorStorage {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
+            self.note_write_attempt();
             let lsn = self.next_lsn().await?;
             let mut params = Self::discovery_create_params(discovery, lsn)?;
             let serde_json::Value::Object(ref mut values) = params else {
@@ -5124,6 +5141,7 @@ impl Storage for FalkorStorage {
         let mut attempt = 0usize;
         let (lsn, now) = loop {
             attempt += 1;
+            self.note_write_attempt();
             let lsn = self.next_lsn().await?;
             let now = Utc::now();
             let props_json = match self.get_memory(id).await? {
@@ -5227,6 +5245,7 @@ impl Storage for FalkorStorage {
             let mut attempt = 0usize;
             let (block, piece_records, piece_invalidations) = loop {
                 attempt += 1;
+                self.note_write_attempt();
                 let block = self.next_lsn_block(piece.len()).await?;
                 let now = Utc::now();
                 let mut parts = vec![(
@@ -5555,6 +5574,13 @@ impl FalkorStorage {
     #[doc(hidden)]
     pub fn take_ordering_retries_for_testing(&self) -> u64 {
         self.ordering_retries.swap(0, Ordering::Relaxed)
+    }
+    /// Reset and return every attempt the retrying compound writes made,
+    /// whatever each attempt's verdict (R18-5).
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub fn take_write_attempts_for_testing(&self) -> u64 {
+        self.write_attempts.swap(0, Ordering::Relaxed)
     }
     /// The last LSN this process reserved: the block's last LSN for a
     /// compound write, which its ordering guard checks (R18-1).
