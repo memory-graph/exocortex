@@ -1090,7 +1090,23 @@ impl Operation for PreflightWrapupOp {
         })?;
         let cache = ctx.cache.clone();
         let org = ctx.visibility_ctx.org_id.to_string();
-        let vc = ctx.visibility_ctx.clone();
+        // R18-4: the batch's project/team joins the LOOKUP scope — the
+        // same widening the client's tool and end_session's self-preflight
+        // apply (R12-45) — so a cross-batch edge target in the batch's own
+        // scope resolves here too, instead of landing in `unverified` on
+        // every surface but the client.
+        let mut vc = ctx.visibility_ctx.clone();
+        if !input.project_id.is_empty()
+            && !vc
+                .project_ids
+                .iter()
+                .any(|p| p.as_str() == input.project_id)
+        {
+            vc.project_ids.push(input.project_id.clone().into());
+        }
+        if !input.team_id.is_empty() && !vc.team_ids.iter().any(|t| t.as_str() == input.team_id) {
+            vc.team_ids.push(input.team_id.clone().into());
+        }
         Ok(crate::preflight::validate_batch(
             &ontology,
             &input.memories,

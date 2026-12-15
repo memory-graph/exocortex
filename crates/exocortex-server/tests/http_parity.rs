@@ -1156,3 +1156,90 @@ async fn promote_visibility_refuses_an_unscoped_label_over_http() {
         Visibility::Project
     );
 }
+
+/// R18-4 over HTTP: an edge that targets a memory in the batch's project —
+/// outside the caller's `project_ids` — is looked up and its type triple
+/// verified on the wire too, byte-identically to the typed handler; the
+/// batch's `project_id` used to widen only the client's own tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_wrapup_verifies_a_batch_scope_edge_target_over_http() {
+    let onto = ontology();
+    let storage = Arc::new(InMemoryStorage::new(onto.clone()));
+    let (cache, _rx) = LocalCache::new(16 * 1024 * 1024);
+    let mut in_project = mem("problem in project-b", 0x61);
+    in_project.memory_type = onto.memory_type_id("Problem").unwrap();
+    in_project.visibility = Visibility::Project;
+    in_project.context.project_id = Some("project-b".into());
+    let mut snap = GraphSnapshot::empty();
+    snap.push_test_memory(in_project.clone());
+    cache.publish("org", Arc::new(snap));
+    // The caller sits in no project and may read up to Org.
+    let ctx = Arc::new(OpContext {
+        visibility_ctx: ops_vc("org", "alice", Visibility::Org),
+        audit_admin: true,
+        storage: storage.clone() as Arc<dyn exocortex_storage::Storage>,
+        cache: Arc::new(cache),
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(5),
+        ontology: Some(onto),
+        ingest_preflight: None,
+        embedding_reindex: None,
+    });
+    let principals = Arc::new(
+        exocortex_server::principal::PrincipalRegistry::single_with_audit_admin(
+            "test-only-wrapup-bearer-token-0000000".into(),
+            ctx.visibility_ctx.clone(),
+            true,
+        )
+        .unwrap(),
+    );
+    let bind = HttpBind::with_principals(ctx.clone(), principals);
+    let app = bind.router(None);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let input = serde_json::json!({
+        "project_id": "project-b",
+        "memories": [{
+            "draft_key": "f",
+            "memory_type": "Fix",
+            "title": "Fixed pool exhaustion",
+            "content": "c",
+            "visibility": "org",
+            "tags": []
+        }],
+        "edges": [{
+            "from_draft_key": "f",
+            "to_draft_key": "",
+            "to_memory_id": hex(&in_project.id),
+            "kind": "Fixes",
+            "strength": 0.9
+        }]
+    });
+    let (status, over_http, raw) = http(
+        addr,
+        "POST",
+        "/v1/preflight_wrapup",
+        Some("test-only-wrapup-bearer-token-0000000"),
+        Some(&input),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    assert_eq!(
+        over_http["unverified"].as_array().map(Vec::len),
+        Some(0),
+        "the batch's project widens the lookup over HTTP: {over_http}"
+    );
+    assert_eq!(over_http["would_reject"], 0, "{over_http}");
+    assert_eq!(over_http["would_accept"], 2, "{over_http}");
+    let entry = entries()
+        .into_iter()
+        .find(|e| e.name == "preflight_wrapup")
+        .expect("preflight_wrapup registered");
+    let typed = (entry.handler)(entry, &ctx, input.clone())
+        .await
+        .expect("typed surface");
+    assert_eq!(typed, over_http, "byte-identical across surfaces");
+}

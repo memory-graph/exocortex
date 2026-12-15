@@ -1778,6 +1778,91 @@ async fn preflight_wrapup_validates_under_the_batch_scope() {
     assert_eq!(empty_team["would_reject"], 1, "{empty_team}");
 }
 
+/// R18-4: the batch's `project_id` (and `team_id`) is documented to widen
+/// the edge-target lookup (R12-45), but the registry handler passed the
+/// caller's context unchanged, so over HTTP or the registry an edge to a
+/// memory in the batch's own scope stayed `unverified` while the client's
+/// own tool verified it. The handler now widens the lookup like the client.
+#[tokio::test]
+async fn preflight_wrapup_verifies_an_edge_target_in_the_batch_scope() {
+    let onto = ontology();
+    let (cache, _rx) = LocalCache::new(16 * 1024 * 1024);
+    let problem = onto.memory_type_id("Problem").expect("Problem registered");
+    let mut in_project = mem("problem in project-b");
+    in_project.memory_type = problem;
+    in_project.visibility = Visibility::Project;
+    in_project.context.project_id = Some("project-b".into());
+    let mut in_team = mem("problem in team-b");
+    in_team.memory_type = problem;
+    in_team.visibility = Visibility::Team;
+    in_team.context.team_id = Some("team-b".into());
+    let mut snap = GraphSnapshot::empty();
+    snap.push_test_memory(in_project.clone());
+    snap.push_test_memory(in_team.clone());
+    cache.publish("org", Arc::new(snap));
+    // The caller sits in neither scope, and may read up to Org.
+    let ctx = OpContext {
+        visibility_ctx: ops_vc("org", "alice", Visibility::Org),
+        audit_admin: false,
+        storage: Arc::new(InMemoryStorage::new(onto.clone())),
+        cache: Arc::new(cache),
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(5),
+        ontology: Some(onto.clone()),
+        ingest_preflight: None,
+        embedding_reindex: None,
+    };
+    let entry = entries()
+        .into_iter()
+        .find(|e| e.name == "preflight_wrapup")
+        .expect("preflight_wrapup registered");
+    let batch = |project_id: &str, team_id: &str, target: &Memory| {
+        serde_json::json!({
+            "project_id": project_id,
+            "team_id": team_id,
+            "memories": [{
+                "draft_key": "f",
+                "memory_type": "Fix",
+                "title": "Fixed pool exhaustion",
+                "content": "c",
+                "visibility": "org",
+                "tags": []
+            }],
+            "edges": [{
+                "from_draft_key": "f",
+                "to_draft_key": "",
+                "to_memory_id": hex(&target.id),
+                "kind": "Fixes",
+                "strength": 0.9
+            }]
+        })
+    };
+
+    for (project_id, team_id, target) in [("project-b", "", &in_project), ("", "team-b", &in_team)]
+    {
+        let result = (entry.handler)(entry, &ctx, batch(project_id, team_id, target))
+            .await
+            .expect("the registry answers the preflight");
+        assert_eq!(
+            result["unverified"].as_array().map(Vec::len),
+            Some(0),
+            "an edge target in the batch's scope is looked up, not left unverified: {result}"
+        );
+        assert_eq!(result["would_reject"], 0, "{result}");
+        assert_eq!(result["would_accept"], 2, "{result}");
+    }
+
+    // The widening is the batch's alone: the same target under another
+    // project, or none, is not in the caller's lookup scope.
+    let result = (entry.handler)(entry, &ctx, batch("project-c", "", &in_project))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["unverified"].as_array().map(Vec::len),
+        Some(1),
+        "a target outside both the caller's and the batch's scope stays unverified: {result}"
+    );
+}
+
 /// D4 (§24 q5): `reindex_embeddings` is admin-only and fails LOUDLY on
 /// surfaces with no embedding runtime (standalone MCP) rather than
 /// approximating a re-embed.
