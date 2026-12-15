@@ -1,0 +1,198 @@
+# Round 19 — review of the morning's four rows and the 0.5.12 release (2026-12-15)
+
+**Scope.** `f8a328f..15a5b4f` on `main`: D99 (`2f1c06f`), D100
+(`63f23a5`), D103 (`605e5c6`), D102 (`90278ce`), their plan closures, and
+the 0.5.12 release cut over them (`00b75fe`, REL16).
+
+**Why this round.** The plan's directive is a review at a wave boundary.
+After REL16 every locally satisfiable row was closed; what remained was
+the owner's calls.
+
+**Method.** Three read-only lens agents (correctness with security,
+performance and architecture folded in; tests; product and acceptance)
+over one `diff.patch` with a `ticket.md`, `disclosures.md` and
+`validation.md`. The fixes were small enough that the coordinator landed
+them itself, in three commits, validated the closing tree and ran six
+mutations, keeping their output this time (`r19-mutations.log`).
+
+**Verdict.** No blocking finding. Thirteen advisory findings, all fixed;
+the compatibility fingerprint did not move. The round also found this
+plan and the 0.5.12 release note saying more than the evidence in eight
+places, all corrected with this document.
+
+## What the lenses verified clean
+
+- **The journal guard refuses whole** (`falkor.rs`, D99): its text is
+  byte-identical to the old fragment write's guard; every part follows
+  the `WITH 1 AS __batch_step` separator; the guard is composed before
+  the row loop and the fragment after it; the lease and endpoint guards
+  write nothing; no other template runs the same `OPTIONAL MATCH … WHERE
+  … IS NULL OR` shape as a query's first clause, so the store quirk the
+  commit pinned is relied on nowhere else.
+- **The keyed retry is safe** (D100): a lost keyed attempt writes
+  exactly the marker; the release matches the key and this claim's own
+  token; a second worker claiming between the release and the retry makes
+  this worker answer `Ok(false)`, claim-and-publish that worker's stored
+  payloads, or answer "owned by another worker", never a re-delivery of
+  committed rows.
+- **No spin in the bounded wait** (D103), and quiet-hours deferrals are
+  promoted before the bound is read, so it changes nothing for them.
+- **The import's report** (D102): positions are the backup's own, the
+  length check still runs on every entry, and the reasons are the
+  kernel's texts, with no paths or tenant ids.
+
+## Advisory findings
+
+**R19-1 — the journal twin answered for any journal under the lease**
+(tests, correctness). The twin names the journal guard whenever a
+foreign Active journal exists, regardless of which guard emptied the
+query; nothing sent a journaled batch with a missing endpoint under a
+journal. Fix: a live test under the batch's own Active journal keeps the
+endpoint text. Recorded, not changed: when both guards could refuse (a
+foreign journal and a missing endpoint) the journal is named although
+the endpoint guard refused first; both sentences of that text are true
+and the batch is refused either way.
+
+**R19-2 — the keyed marker's "not this claim's to give back" branch had
+no check** (tests). Fix: a test hook forces that answer; the test pins
+that no retry runs, the caller reads the refusal it always read, nothing
+landed, and the next delivery commits once.
+
+**R19-3 — "the earliest due time" read the first member the store
+listed** (tests). Fix: the minimum over every member, pinned with three
+members in the wrong order.
+
+**R19-4 — a structurally broken entry's abort had no test** (tests).
+Fix: a test.
+
+**R19-5 — the catalogue gate checked only for a dollar sign** (tests).
+Every parameter a template's text binds is now asserted listed, since
+the adapter binds exactly the listed names and an unlisted one would
+fail the query at run time. All 133 templates pass.
+
+**R19-6 — the D103 live test leaned on a one-second window a slow host
+would miss** (tests). Fix: it takes the due time it measured; a poll that
+starts after it is asserted as delivering at once.
+
+**R19-7 — the CLI's "left out" line was not pinned to the entry**
+(tests). Fix: the test asserts the exact line, once.
+
+**R19-8 — an assertion that could not fail** (tests) once the one before
+it held: folded into that one's message.
+
+**R19-9 — the retry's log line could not tell the keyed path from any
+other batch** (product). Fix: the keyed path has a label of its own.
+
+**R19-10 — three things the documents called the import are no longer
+true** (correctness, product): the help text, the README and the module
+doc called it all-or-nothing; the PRD named a case the format cannot
+hold and carried a duplicate list number. All corrected; the gates are
+all-or-nothing and revalidation is per entry.
+
+**R19-11 — the D99 row's recorded mutation stops its test at the first
+line, not at the reads of the store** (tests). The after-the-rows shape
+is what exercises them; it was run this round and is recorded below.
+
+**R19-12 — the implementer's lost report was nowhere recorded** (product).
+The D99 and D100 rows now say that the record is the coordinator's own.
+
+**R19-13 — the header's "only the owner's calls remain" omitted two
+rows** (product): D97, an observation with no known failure, and D33,
+whose gate its row did not name. Both are named now; D33's row records
+the call.
+
+## What the round corrected in the plan and the release note
+
+- **The graph 0.5.12's check ran on** was 0.5.11's (25,350 edges and
+  1,541 memories, not 25,823 and 1,550).
+- **"Each committed on its first retry."** The three retry lines record
+  the lost attempt and an armed retry; they do not say which writer lost
+  (the label was shared) or that each retry committed. The row now says
+  what they prove: the classifier read three empty results as ordering
+  losses and no retry was refused.
+- **"Every check since 0.5.10 logged" the refusal line.** 0.5.10's aimed
+  check did not; the two unaimed runs and 0.5.11's check did.
+- **"Ten reseed or hydration retries, each recovered."** They are ten
+  failure lines (six cache-reseed retries and four streams closed for a
+  client reseed), none followed by another failure line.
+- **"CI's gate shard runs them."** It runs `deployment-acceptance`;
+  `mock-provider-audit` is on-demand and was not run. All three release
+  rows said it.
+- **"Nothing committed in any of them"** (D100): no row commits; the
+  marker a lost attempt wrote is written and given back.
+- **"Never retried"** (D99): on its own; a rival commit racing the
+  classifier's watermark read can cost attempts.
+- **"Each with a live test"** (the late-morning entry): D102's test is
+  offline.
+- A stale cell: D82's Backlog row still said "In progress" while its
+  In-progress row said Done.
+
+## Mutation pass
+
+Each mutation was applied to the closing tree, the crate recompiled, the
+named test run, and the mutation reverted; the output is kept.
+
+| # | Mutation | Test that must go red | Failing line | Result |
+|---|---|---|---|---|
+| J1 | the twin names any journal | the endpoint text under the batch's own journal | `fencing_live.rs:1658` | red |
+| J2 | the marker-not-ours branch removed | the keyed marker test | `fencing_live.rs:2132` (a retry ran) | red |
+| J3 | the earliest due time taken as the first listed | the wait's unit test | `fire.rs:913` | red |
+| J4 | a structurally broken entry no longer aborts | the import's abort test | `backup_restore.rs:576` | red |
+| J5 | a template parameter unlisted | the catalogue test | `tests/cypher.rs:72` | red |
+| J6 | the journal guard composed after the rows again | the journal-guard test | `fencing_live.rs:1433` ("the refused batch's memory row landed") | red |
+
+J6 is the measured defect itself, run for the record after R19-11.
+
+## Unverified questions — dispositions
+
+- *Which writer lost the ordering in 0.5.12's check, and did each retry
+  commit?* Not in that log; the keyed path has had its own label since
+  this round, so the next check can say.
+- *Can an accepted entry's edge name a memory whose only producer is a
+  skipped entry, so the restored entry fails its drain?* The import
+  validates drafts, not cross-entry endpoints; recorded on D102's row as
+  a question, not changed.
+- *The host load during a check and the mutation runs' output.* The
+  check's wrapper prints the load to stdout only; the wrapper now also
+  appends it to the check's output, and this round's mutation output is
+  kept in a file.
+- *Do the live legs' earlier failures under load recur on an idle host?*
+  Three different single tests failed with a connection error or a timing
+  bound across three loaded runs; on a quiet host the same suites were
+  green (the fencing suite 30 passed three times). No code under test
+  changed between those runs.
+- *A released keyed marker re-claimed by another worker between the
+  release and the retry.* By reading, answered as not committed, never as
+  a re-delivery; a two-worker live test would pin it.
+
+## Lens roster and cost
+
+Three read-only lens agents (correctness and tests at complex tier,
+product at standard), about 30 minutes wall-clock in parallel.
+
+## Validation of the closing tree
+
+`bbbe1d0`, Linux container: `cargo fmt --check`; workspace clippy with
+every test feature on (`-D warnings`) and without; the workspace suite
+with the matrix features; doctests; xtask's own unit tests; the gates
+kernel-purity, fingerprint (`46282e1b…6554`, unmoved),
+compatibility-policy, seam-inventory, adapter-contract, gen-schemas,
+gen-playbook, no-llm, proto-sync, signing-hygiene, metrics-hygiene,
+dead-enforcement, auth-coverage, artifact-equivalence,
+acceptance-coverage, ontology-surfaces and write-path-parity;
+`wire-standalone`; the server's lib tests; and the release-script
+fixture: every step exit 0. `storage-conformance` with both live legs
+was run twice: on a host at load 34 one fencing test failed with a
+connection error at a seeding step, and behind a quiet-host wait the
+gate was green in every suite but the timing-bound ceiling test D98
+parks on (169 passed, that one miss at a load that rose to 28 mid-run).
+The fencing suite itself passed 30 of 30 three times on the same code
+when the host was quiet. CI on the pushed branch is the last gate; its
+run id goes on the plan's entry.
+
+## What the round leaves open
+
+- The owner's calls, as the plan lists them, with D97 and D33 named
+  beside them.
+- 0.5.13 when there is a reason: this round's fixes are on `main` and in
+  no release (a test-only change, a log label and the help text).
