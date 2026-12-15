@@ -104,12 +104,18 @@ pub struct FalkorStorage {
     restore_piece_release: tokio::sync::Notify,
     #[cfg(feature = "integration")]
     ordering_retries: AtomicU64,
+    /// The last LSN this process reserved (integration tests only): the
+    /// value a compound write's ordering guard checks.
+    #[cfg(feature = "integration")]
+    last_reserved_lsn: AtomicU64,
 }
 
-/// D95: how many times a compound write that lost graph commit ordering is
-/// re-reserved and sent again before the adapter gives up with the ordering
-/// error. A lost attempt commits nothing (its query returns no row), so a
-/// retry is safe; a stale lease is never retried.
+/// D95: how many attempts a compound write that lost graph commit
+/// ordering gets before the adapter gives up with the ordering error.
+/// A lost attempt commits nothing: the ordering guard is composed before
+/// every other part, so when it refuses no later part runs and the query
+/// returns no row; a retry is safe. A stale lease and a row guard's
+/// refusal are never retried.
 pub const COMMIT_ORDERING_ATTEMPTS: usize = 4;
 
 /// D95: which guard refused a compound write that returned no row. The
@@ -121,10 +127,11 @@ pub const COMMIT_ORDERING_ATTEMPTS: usize = 4;
 enum EmptyCommit {
     /// The lease is no longer current: expired, or re-acquired (R-C3).
     StaleLease(u64),
-    /// The LSN-ordering guard refused; nothing committed.
+    /// The LSN-ordering guard refused: a later reservation reached the
+    /// store first. Nothing of this attempt ran.
     LostOrdering(u64),
-    /// The lease and ordering guards passed; a later row guard (an
-    /// endpoint, an absent row) produced no row.
+    /// The ordering guard passed (or the write has none) and a later row
+    /// guard (an endpoint, an absent row) produced no row. Never retried.
     RowGuard,
 }
 
@@ -896,6 +903,8 @@ impl FalkorStorage {
             restore_piece_release: tokio::sync::Notify::new(),
             #[cfg(feature = "integration")]
             ordering_retries: AtomicU64::new(0),
+            #[cfg(feature = "integration")]
+            last_reserved_lsn: AtomicU64::new(0),
         };
         let graphs = this
             .client
@@ -1567,6 +1576,8 @@ impl FalkorStorage {
             .await
             .map_err(|e| StorageError::Backend(e.to_string()))?;
         #[cfg(feature = "integration")]
+        self.last_reserved_lsn.store(n, Ordering::Relaxed);
+        #[cfg(feature = "integration")]
         if self
             .pause_next_lsn
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1747,11 +1758,18 @@ impl FalkorStorage {
     /// D95: name the guard that emptied a compound write. The lease is
     /// asked first, because a stale lease must stay `FencedWriteRejected`
     /// and must never be retried. With the lease current (or the write
-    /// unfenced), the watermark tells the two remaining guards apart: the
-    /// ordering guard admits a write only while the watermark is below
-    /// `ordering_lsn`, so a watermark at or past it means that guard
-    /// refused; below it the guard passed and a row guard emptied the write.
-    /// `ordering_lsn` is `None` for a write with no ordering guard.
+    /// unfenced), the watermark tells the two remaining guards apart.
+    /// LSNs are unique per reservation, so a rival that reserved later and
+    /// reached the store first left the watermark strictly above
+    /// `ordering_lsn`: that is an ordering loss. The ordering guard is
+    /// composed first and, when it passes, writes the watermark to the
+    /// write's own LSN, so an equal watermark means it passed and a later
+    /// row guard (a missing endpoint, an absent row) refused. Below cannot
+    /// follow a guarded write — the guard admits only a lower watermark and
+    /// then sets its own LSN — and is treated as a row guard too: it is
+    /// never retried, and the caller names it through
+    /// [`EmptyCommit::into_error`]. `ordering_lsn` is `None` for a write
+    /// with no ordering guard.
     async fn classify_empty_commit(
         &self,
         lease: Option<&OwnerLease>,
@@ -1765,7 +1783,7 @@ impl FalkorStorage {
         let Some(ordering_lsn) = ordering_lsn else {
             return Ok(EmptyCommit::RowGuard);
         };
-        Ok(if self.graph_committed_lsn().await? >= ordering_lsn {
+        Ok(if self.graph_committed_lsn().await? > ordering_lsn {
             EmptyCommit::LostOrdering(ordering_lsn)
         } else {
             EmptyCommit::RowGuard
@@ -2440,6 +2458,8 @@ impl FalkorStorage {
             .map_err(|e| StorageError::Backend(e.to_string()))?;
         let start = end + 1 - n as u64;
         let block = start..start + n as u64;
+        #[cfg(feature = "integration")]
+        self.last_reserved_lsn.store(end, Ordering::Relaxed);
         #[cfg(feature = "integration")]
         if self
             .pause_next_lsn
@@ -5522,6 +5542,13 @@ impl FalkorStorage {
     #[doc(hidden)]
     pub fn take_ordering_retries_for_testing(&self) -> u64 {
         self.ordering_retries.swap(0, Ordering::Relaxed)
+    }
+    /// The last LSN this process reserved: the block's last LSN for a
+    /// compound write, which its ordering guard checks (R18-1).
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub fn last_reserved_lsn_for_testing(&self) -> u64 {
+        self.last_reserved_lsn.load(Ordering::Relaxed)
     }
     /// Inject a Redis frontier failure before the next snapshot read.
     #[cfg(feature = "integration")]

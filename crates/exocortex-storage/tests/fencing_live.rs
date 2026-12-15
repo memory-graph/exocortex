@@ -1302,3 +1302,129 @@ async fn a_current_lease_is_not_reported_stale_when_the_journal_guard_refuses() 
         .unwrap();
     s.release_lease(lease).await.unwrap();
 }
+
+// ---- R18-1: a row guard's refusal is named, never retried as an ordering loss ----
+
+/// The text the unfenced batch has always answered for a missing endpoint.
+const BATCH_ROW_GUARD_REJECTED: &str = "atomic batch rejected: relationship endpoint missing";
+
+/// R18-1: the ordering guard runs before the row guards and, when it
+/// passes, advances the watermark to the batch's own LSN. A refusal by the
+/// endpoint guard therefore reads "watermark at my LSN" too, and D95 read
+/// that as an ordering loss: the batch was re-reserved three times and
+/// answered `mutation LSN N lost graph commit ordering` instead of the
+/// endpoint text.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfenced_batch_refused_by_a_row_guard_is_not_retried_as_an_ordering_loss() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping an_unfenced_batch_refused_by_a_row_guard_is_not_retried_as_an_ordering_loss: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("row_guard_unfenced").await;
+    let staged = mem(80);
+    let missing = MemoryId::new_v7();
+    let error = s
+        .upsert_batch(&[staged.clone()], &[rel(staged.id, missing)])
+        .await
+        .expect_err("a relationship to a missing endpoint refuses the batch");
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if detail == BATCH_ROW_GUARD_REJECTED),
+        "the endpoint guard is named, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a row guard's refusal is never retried"
+    );
+    assert!(
+        s.get_memory(&staged.id).await.unwrap().is_none(),
+        "nothing from the refused batch landed"
+    );
+    assert_eq!(assertion_count(&s, &staged.id).await, 0);
+    s.release_lease(lease).await.unwrap();
+}
+
+/// R18-1: the same batch fenced under a current lease answers the same
+/// row-guard text — no retry, not `FencedWriteRejected` — and the store
+/// shows the premise the verdict rests on: the passed ordering guard left
+/// the watermark equal to the batch's reserved LSN, not above it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_batch_refused_by_a_row_guard_under_a_current_lease_is_named_not_retried() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_fenced_batch_refused_by_a_row_guard_under_a_current_lease_is_named_not_retried: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("row_guard_fenced").await;
+    let staged = mem(81);
+    let missing = MemoryId::new_v7();
+    let error = s
+        .upsert_batch_fenced(&[staged.clone()], &[rel(staged.id, missing)], &lease)
+        .await
+        .expect_err("a relationship to a missing endpoint refuses the fenced batch");
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if detail == BATCH_ROW_GUARD_REJECTED),
+        "the endpoint guard is named, not a stale lease, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a row guard's refusal is never retried"
+    );
+    let watermark = s.graph_committed_lsn_for_testing().await.unwrap();
+    assert_eq!(
+        watermark,
+        s.last_reserved_lsn_for_testing(),
+        "a passed ordering guard leaves the watermark at the batch's own last LSN"
+    );
+    assert!(
+        s.get_memory(&staged.id).await.unwrap().is_none(),
+        "nothing from the refused batch landed"
+    );
+    assert_eq!(assertion_count(&s, &staged.id).await, 0);
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    s.release_lease(lease).await.unwrap();
+}
+
+/// R18-1: a fenced delete of an absent row is the delete's own row guard
+/// refusing. It used to be retried as an ordering loss and answered
+/// `mutation LSN N lost graph commit ordering`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_delete_of_an_absent_row_is_named_not_retried() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_fenced_delete_of_an_absent_row_is_named_not_retried: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("row_guard_delete").await;
+    let absent = MemoryId::new_v7();
+    let error = s
+        .delete_memory_fenced(&absent, &lease)
+        .await
+        .expect_err("an absent row refuses the delete");
+    assert!(
+        matches!(
+            &error,
+            StorageError::Backend(detail)
+                if detail == "fenced delete rejected: the memory row is absent; nothing committed"
+        ),
+        "the absent-row guard is named, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a row guard's refusal is never retried"
+    );
+    assert!(s.get_memory(&absent).await.unwrap().is_none());
+    assert_eq!(assertion_count(&s, &absent).await, 0);
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    s.release_lease(lease).await.unwrap();
+}
