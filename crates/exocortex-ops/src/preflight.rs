@@ -106,13 +106,68 @@ fn parse_visibility(s: &str) -> Option<Visibility> {
 /// only validity and no-widening are enforced (P4's stated exception).
 const CEILING: Visibility = Visibility::Org;
 
-/// Run the local pass. `lookup_type` resolves an existing memory id
-/// (32-hex) to its stored memory type through the local cache; `None`
-/// means "not cached" and the edge lands in `unverified`.
+/// D96: the scope a batch is written under — the `project_id` / `team_id`
+/// the batch carries on the wire. The kernel draft each proposed memory
+/// becomes is stamped with them, so the validator sees the row the server
+/// would store. An empty string means "none".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchScope<'a> {
+    /// The batch's project id; empty = none.
+    pub project_id: &'a str,
+    /// The batch's team id; empty = none.
+    pub team_id: &'a str,
+}
+
+/// The kernel draft one proposed memory becomes under `scope` — the
+/// draft `validate_draft` judges (W2: the same call Submit makes).
+fn kernel_probe(
+    m: &PreflightMemoryDraft,
+    memory_type: u8,
+    visibility: Visibility,
+    scope: BatchScope<'_>,
+) -> exocortex_kernel::MemoryDraft {
+    exocortex_kernel::MemoryDraft {
+        memory_type,
+        title: m.title.clone().into(),
+        content: m.content.clone(),
+        summary: None,
+        visibility,
+        context: exocortex_kernel::MemoryContext {
+            timestamp: chrono::Utc::now(),
+            // D31: an empty scope normalizes to None, as ingest and the
+            // offline path do — an unscoped row never claims a phantom
+            // project or team.
+            project_id: (!scope.project_id.is_empty()).then(|| scope.project_id.into()),
+            project_path: None,
+            team_id: (!scope.team_id.is_empty()).then(|| scope.team_id.into()),
+            tenant_id: None,
+            session_id: None,
+            user_id: None,
+            created_by: None,
+            files_involved: Default::default(),
+            languages: Default::default(),
+            frameworks: Default::default(),
+            technologies: Default::default(),
+            git_commit: None,
+            git_branch: None,
+            working_directory: None,
+            entities: Default::default(),
+            additional_metadata: serde_json::Value::Null,
+        },
+        edge_hints: Default::default(),
+        external_key: None,
+    }
+}
+
+/// Run the local pass. `scope` is the batch's own project/team (empty =
+/// none), stamped onto every kernel draft below; `lookup_type` resolves an
+/// existing memory id (32-hex) to its stored memory type through the local
+/// cache; `None` means "not cached" and the edge lands in `unverified`.
 pub fn validate_batch(
     ontology: &Ontology,
     memories: &[PreflightMemoryDraft],
     edges: &[PreflightEdgeHint],
+    scope: BatchScope<'_>,
     mut lookup_type: impl FnMut(&str) -> Option<u8>,
 ) -> PreflightResult {
     let mut rejections: Vec<LocalRejection> = Vec::new();
@@ -173,35 +228,9 @@ pub fn validate_batch(
             });
             continue;
         }
-        // W2: the kernel owns the rulebook — same call Submit makes.
-        let probe = exocortex_kernel::MemoryDraft {
-            memory_type: mt,
-            title: m.title.clone().into(),
-            content: m.content.clone(),
-            summary: None,
-            visibility: vis,
-            context: exocortex_kernel::MemoryContext {
-                timestamp: chrono::Utc::now(),
-                project_id: None,
-                project_path: None,
-                team_id: None,
-                tenant_id: None,
-                session_id: None,
-                user_id: None,
-                created_by: None,
-                files_involved: Default::default(),
-                languages: Default::default(),
-                frameworks: Default::default(),
-                technologies: Default::default(),
-                git_commit: None,
-                git_branch: None,
-                working_directory: None,
-                entities: Default::default(),
-                additional_metadata: serde_json::Value::Null,
-            },
-            edge_hints: Default::default(),
-            external_key: None,
-        };
+        // W2: the kernel owns the rulebook — same call Submit makes, on
+        // the draft as it would be stored under the batch's scope.
+        let probe = kernel_probe(m, mt, vis, scope);
         if let Err(e) = exocortex_kernel::validator::validate_draft(
             ontology,
             &probe,
@@ -414,6 +443,13 @@ fn kernel_correction(e: &exocortex_kernel::KernelError) -> String {
 mod tests {
     use super::*;
 
+    /// The default fixture writes under one project (the drafts below
+    /// are project-visible; D96: the scope must back the label).
+    const SCOPE: BatchScope<'static> = BatchScope {
+        project_id: "project-a",
+        team_id: "",
+    };
+
     fn ontology() -> Ontology {
         let _ = std::hint::black_box(exocortex_pack_dev_v1::pack_def().name.clone());
         exocortex_kernel::pack::load_registered_packs().expect("pack set assembles")
@@ -448,7 +484,7 @@ mod tests {
             draft("f", "Fix", "Fixed pool exhaustion"),
         ];
         let edges = [edge("f", "p", "Fixes")];
-        let r = validate_batch(&onto, &mems, &edges, |_| None);
+        let r = validate_batch(&onto, &mems, &edges, SCOPE, |_| None);
         assert!(r.rejections.is_empty(), "{:?}", r.rejections);
         assert_eq!(r.would_reject, 0);
     }
@@ -461,10 +497,10 @@ mod tests {
             draft("t", "Technology", "falkor"),
         ];
         // Fixes requires (Fix, Error|Problem); Command->Technology is invalid.
-        let mut r = validate_batch(&onto, &mems, &[edge("c", "t", "Fixes")], |_| None);
+        let mut r = validate_batch(&onto, &mems, &[edge("c", "t", "Fixes")], SCOPE, |_| None);
         assert_eq!(r.rejections[0].code, "InvalidTypeTriple");
         assert!(r.rejections[0].correction.contains("RelatedTo"));
-        r = validate_batch(&onto, &mems, &[edge("c", "t", "Extends")], |_| None);
+        r = validate_batch(&onto, &mems, &[edge("c", "t", "Extends")], SCOPE, |_| None);
         assert_eq!(r.rejections[0].code, "UnknownKind");
     }
 
@@ -472,7 +508,9 @@ mod tests {
     fn computed_only_kind_rejected_locally() {
         let onto = ontology();
         let mems = [draft("a", "Technology", "a"), draft("b", "Technology", "b")];
-        let r = validate_batch(&onto, &mems, &[edge("a", "b", "SimilarTo")], |_| None);
+        let r = validate_batch(&onto, &mems, &[edge("a", "b", "SimilarTo")], SCOPE, |_| {
+            None
+        });
         assert_eq!(r.rejections[0].code, "ComputedKindRejected");
     }
 
@@ -484,17 +522,17 @@ mod tests {
         e.to_draft_key = String::new();
         e.to_memory_id = "0".repeat(32);
         // Cached as Error → triple OK.
-        let r = validate_batch(&onto, &mems, &[e.clone()], |_| {
+        let r = validate_batch(&onto, &mems, &[e.clone()], SCOPE, |_| {
             Some(onto.memory_type_by_name["Error"])
         });
         assert!(r.rejections.is_empty(), "{:?}", r.rejections);
         // Cached as Technology → triple fails server-side-equivalently.
-        let r = validate_batch(&onto, &mems, &[e.clone()], |_| {
+        let r = validate_batch(&onto, &mems, &[e.clone()], SCOPE, |_| {
             Some(onto.memory_type_by_name["Technology"])
         });
         assert_eq!(r.rejections[0].code, "InvalidTypeTriple");
         // Not cached → unverified, never a silent pass.
-        let r = validate_batch(&onto, &mems, &[e], |_| None);
+        let r = validate_batch(&onto, &mems, &[e], SCOPE, |_| None);
         assert!(r.rejections.is_empty());
         assert_eq!(r.unverified.len(), 1);
         assert!(r.unverified[0].reason.contains("server-side"));
@@ -505,8 +543,42 @@ mod tests {
         let onto = ontology();
         let long = "x".repeat(201);
         let mems = [draft("a", "Fix", &long)];
-        let r = validate_batch(&onto, &mems, &[], |_| None);
+        let r = validate_batch(&onto, &mems, &[], SCOPE, |_| None);
         assert_eq!(r.rejections[0].code, "Unknown");
         assert!(r.rejections[0].detail.contains("200"));
+    }
+
+    /// D96: the batch's project/team reaches the kernel draft the
+    /// validator judges — the row as the server would store it. An empty
+    /// scope is no scope (D31: never a phantom project).
+    #[test]
+    fn the_batch_scope_reaches_the_kernel_draft() {
+        let onto = ontology();
+        let m = draft("p", "Problem", "Pool exhausted");
+        let mt = onto.memory_type_id("Problem").unwrap();
+        let scoped = kernel_probe(
+            &m,
+            mt,
+            Visibility::Project,
+            BatchScope {
+                project_id: "project-a",
+                team_id: "team-b",
+            },
+        );
+        assert_eq!(scoped.context.project_id.as_deref(), Some("project-a"));
+        assert_eq!(scoped.context.team_id.as_deref(), Some("team-b"));
+        assert_eq!(scoped.visibility, Visibility::Project);
+        assert_eq!(scoped.title, "Pool exhausted");
+        let unscoped = kernel_probe(
+            &m,
+            mt,
+            Visibility::Project,
+            BatchScope {
+                project_id: "",
+                team_id: "",
+            },
+        );
+        assert_eq!(unscoped.context.project_id, None);
+        assert_eq!(unscoped.context.team_id, None);
     }
 }

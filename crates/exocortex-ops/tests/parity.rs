@@ -1618,6 +1618,41 @@ async fn preflight_batch_requires_the_backend_ingest_surface() {
     assert!(err.to_string().contains("backend ingest surface"), "{err}");
 }
 
+/// D96: the registry's `preflight_wrapup` judges every draft under the
+/// batch's `project_id` — the scope reaches the kernel draft the
+/// validator sees, the row as the server would store it.
+#[tokio::test]
+async fn preflight_wrapup_validates_under_the_batch_scope() {
+    let (mut ctx, _m) = ctx_sync();
+    ctx.ontology = Some(ontology());
+    let entry = entries()
+        .into_iter()
+        .find(|e| e.name == "preflight_wrapup")
+        .expect("preflight_wrapup registered");
+    let run = |project_id: &str, visibility: &str| {
+        (entry.handler)(
+            entry,
+            &ctx,
+            serde_json::json!({
+                "project_id": project_id,
+                "memories": [{
+                    "draft_key": "p",
+                    "memory_type": "Problem",
+                    "title": "Pool exhausted",
+                    "content": "The pool ran dry under load.",
+                    "visibility": visibility,
+                    "tags": []
+                }],
+                "edges": []
+            }),
+        )
+    };
+    // A project-visible draft under its project is clean.
+    let scoped = run("project-a", "project").await.unwrap();
+    assert_eq!(scoped["would_accept"], 1, "{scoped}");
+    assert_eq!(scoped["would_reject"], 0, "{scoped}");
+}
+
 /// D4 (§24 q5): `reindex_embeddings` is admin-only and fails LOUDLY on
 /// surfaces with no embedding runtime (standalone MCP) rather than
 /// approximating a re-embed.

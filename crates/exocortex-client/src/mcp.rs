@@ -614,10 +614,21 @@ impl ExocortexMcp {
         if !project_id.is_empty() && !vc.project_ids.iter().any(|p| p.as_str() == project_id) {
             vc.project_ids.push(project_id.clone().into());
         }
-        let result = crate::preflight::validate_batch(&self.ontology, &memories, &edges, |id| {
-            let id = exocortex_kernel::MemoryId::parse_hex(id)?;
-            cache.get_memory(&org, &id, &vc).map(|m| m.memory_type)
-        });
+        // D96: the validator judges each draft under the batch's own
+        // scope (this tool's input carries a project, never a team).
+        let result = crate::preflight::validate_batch(
+            &self.ontology,
+            &memories,
+            &edges,
+            crate::preflight::BatchScope {
+                project_id: &project_id,
+                team_id: "",
+            },
+            |id| {
+                let id = exocortex_kernel::MemoryId::parse_hex(id)?;
+                cache.get_memory(&org, &id, &vc).map(|m| m.memory_type)
+            },
+        );
         serde_json::to_string(&result).map_err(|e| e.to_string())
     }
 

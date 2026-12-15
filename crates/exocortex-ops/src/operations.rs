@@ -1070,6 +1070,13 @@ impl Operation for PreflightWrapupOp {
             &ontology,
             &input.memories,
             &input.edges,
+            // D96: the validator judges each draft as the server would
+            // store it — under the batch's own scope. This input carries
+            // a project only; the team is empty (none).
+            crate::preflight::BatchScope {
+                project_id: &input.project_id,
+                team_id: "",
+            },
             |id| {
                 MemoryId::parse_hex(id)
                     .and_then(|id| cache.get_memory(&org, &id, &vc).map(|m| m.memory_type))

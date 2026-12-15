@@ -5,6 +5,6 @@
 //! the client's historical import path stable.
 
 pub use exocortex_ops::preflight::{
-    validate_batch, LocalRejection, PreflightEdgeHint, PreflightMemoryDraft, PreflightResult,
-    UnverifiedCheck,
+    validate_batch, BatchScope, LocalRejection, PreflightEdgeHint, PreflightMemoryDraft,
+    PreflightResult, UnverifiedCheck,
 };

@@ -136,6 +136,18 @@ pub struct EndSessionArgs {
     pub edges: Vec<EdgeHintInput>,
 }
 
+impl EndSessionArgs {
+    /// D96: the scope the batch is written under — the `project_id` /
+    /// `team_id` the wire `ClientMetadata` carries below — in the shape
+    /// the preflight validator takes. An absent or empty team is no team.
+    pub fn batch_scope(&self) -> crate::preflight::BatchScope<'_> {
+        crate::preflight::BatchScope {
+            project_id: &self.project_id,
+            team_id: self.team_id.as_deref().unwrap_or(""),
+        }
+    }
+}
+
 /// One memory draft (§13.5). ONE shape with the registry's preflight
 /// input (D2/CR-9): the MCP tool schema and the HTTP schema cannot
 /// drift because they are the same type.
@@ -280,6 +292,43 @@ fn parse_visibility(s: &str) -> Result<i32, String> {
 }
 
 impl EndSessionTool {
+    /// r4 self-preflight: the SAME local pass `preflight_wrapup` runs.
+    /// The validator judges every draft under the batch's own scope
+    /// (D96) — the row as the server would store it — and the lookup
+    /// scope is widened with that project/team, the way
+    /// `preflight_wrapup`'s is, so a cross-batch edge target in the
+    /// batch's own project resolves.
+    fn self_preflight(&self, args: &EndSessionArgs) -> crate::preflight::PreflightResult {
+        let cache = self.cache.clone();
+        let org = self.org_id.clone();
+        let mut vc = self.vc.clone();
+        if !args.project_id.is_empty()
+            && !vc
+                .project_ids
+                .iter()
+                .any(|id| id.as_str() == args.project_id)
+        {
+            vc.project_ids.push(args.project_id.clone().into());
+        }
+        if let Some(team_id) = args.team_id.as_deref().filter(|id| !id.is_empty()) {
+            if !vc.team_ids.iter().any(|id| id.as_str() == team_id) {
+                vc.team_ids.push(team_id.into());
+            }
+        }
+        crate::preflight::validate_batch(
+            &self.ontology,
+            &args.memories,
+            &args.edges,
+            args.batch_scope(),
+            |id| {
+                cache.as_ref().and_then(|c| {
+                    let id = exocortex_kernel::MemoryId::parse_hex(id)?;
+                    c.get_memory(&org, &id, &vc).map(|m| m.memory_type)
+                })
+            },
+        )
+    }
+
     /// Handle a call. `call_tool` dispatch from the MCP server feeds the
     /// parsed `EndSessionArgs` here.
     pub async fn handle(&self, args: EndSessionArgs) -> Result<EndSessionAck, rmcp::Error> {
@@ -305,29 +354,7 @@ impl EndSessionTool {
         }
         // r4 self-preflight: the SAME local pass preflight_wrapup runs,
         // before any wire work. Invalid batches never leave the process.
-        let cache = self.cache.clone();
-        let org = self.org_id.clone();
-        let mut vc = self.vc.clone();
-        if !args.project_id.is_empty()
-            && !vc
-                .project_ids
-                .iter()
-                .any(|id| id.as_str() == args.project_id)
-        {
-            vc.project_ids.push(args.project_id.clone().into());
-        }
-        if let Some(team_id) = args.team_id.as_deref().filter(|id| !id.is_empty()) {
-            if !vc.team_ids.iter().any(|id| id.as_str() == team_id) {
-                vc.team_ids.push(team_id.into());
-            }
-        }
-        let pre =
-            crate::preflight::validate_batch(&self.ontology, &args.memories, &args.edges, |id| {
-                cache.as_ref().and_then(|c| {
-                    let id = exocortex_kernel::MemoryId::parse_hex(id)?;
-                    c.get_memory(&org, &id, &vc).map(|m| m.memory_type)
-                })
-            });
+        let pre = self.self_preflight(&args);
         if !pre.rejections.is_empty() {
             return Ok(EndSessionAck {
                 accepted: 0,
@@ -953,6 +980,83 @@ struct ToolCallContextArgs {
 impl ToolCallContextArgs {
     fn arguments(&self) -> serde_json::Map<String, serde_json::Value> {
         self.request.arguments.clone().unwrap_or_default()
+    }
+}
+
+/// D96: the self-preflight judges every draft under the batch's scope.
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    /// A tool whose backend is never reached: the self-preflight runs
+    /// before any wire work, so a lazy channel to a dead port suffices.
+    fn tool() -> EndSessionTool {
+        let channel = tonic::transport::Endpoint::from_shared("http://127.0.0.1:9")
+            .unwrap()
+            .connect_lazy();
+        EndSessionTool {
+            client: IngestServiceClient::new(channel),
+            org_id: "org".into(),
+            fingerprint: [0u8; 32],
+            hmac_key: [1u8; 32],
+            node_id: "scope-test".into(),
+            agent_id: "tester".into(),
+            auth_token: None,
+            ontology: Arc::new(
+                exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
+                    .unwrap(),
+            ),
+            cache: None,
+            vc: exocortex_ops::VisibilityContext {
+                user_id: "tester".into(),
+                org_id: "org".into(),
+                project_ids: Default::default(),
+                team_ids: Default::default(),
+                max_visibility: exocortex_kernel::Visibility::Org,
+            },
+            live: None,
+            timeouts: PhaseTimeouts::default(),
+            wal: None,
+        }
+    }
+
+    /// A project-visible draft under the given batch scope.
+    fn args(project_id: &str, team_id: Option<&str>) -> EndSessionArgs {
+        EndSessionArgs {
+            session_id: Some("scope-session".into()),
+            project_id: project_id.into(),
+            team_id: team_id.map(Into::into),
+            memories: vec![MemoryDraftInput {
+                draft_key: "p1".into(),
+                memory_type: "Problem".into(),
+                title: "Pool exhausted".into(),
+                content: "The pool ran dry under load.".into(),
+                visibility: "project".into(),
+                tags: vec![],
+            }],
+            edges: vec![],
+        }
+    }
+
+    /// D96: the batch's project/team is what the self-preflight hands the
+    /// validator — the same scope the wire batch carries. An absent or
+    /// empty team is no team.
+    #[tokio::test]
+    async fn the_self_preflight_hands_the_batch_scope_to_the_validator() {
+        let tool = tool();
+        let none = args("", None);
+        assert_eq!(none.batch_scope().project_id, "");
+        assert_eq!(none.batch_scope().team_id, "");
+        assert_eq!(args("", Some("")).batch_scope().team_id, "");
+
+        let scoped = args("project-a", Some("team-a"));
+        assert_eq!(scoped.batch_scope().project_id, "project-a");
+        assert_eq!(scoped.batch_scope().team_id, "team-a");
+        // The lookup scope is widened with the batch's project/team, as
+        // `preflight_wrapup`'s is, and the pass itself is clean.
+        let pre = tool.self_preflight(&scoped);
+        assert!(pre.rejections.is_empty(), "{:?}", pre.rejections);
+        assert_eq!(pre.would_accept, 1);
     }
 }
 
