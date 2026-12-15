@@ -174,19 +174,24 @@ fn ordering_guard_lsn(parts: &[(&str, serde_json::Value)]) -> Option<u64> {
 enum BatchAttempt {
     /// The query returned its commit row.
     Committed(FencedBatchCommit),
-    /// The query returned no row: a guard stopped it. Which parts ran
-    /// first depends on the guard — the lease, ordering and endpoint
-    /// guards lead the row parts; the journal fragment guard follows
-    /// them. `ordering_lsn` is the LSN its ordering guard checked, when
-    /// it has one.
+    /// The query returned no row: a guard stopped it. The lease, ordering,
+    /// endpoint and journal guards all lead the row parts, so when any of
+    /// them refuses no row part runs. `ordering_lsn` is the LSN its
+    /// ordering guard checked, when it has one.
     NoRow { ordering_lsn: Option<u64> },
 }
 
 /// D95: what a compound batch answers when its ordering guard did not
 /// refuse and the query still returned no row: a missing relationship
-/// endpoint, or a trailing guard such as the journal fragment's. The text
-/// the unfenced batch has always answered for the endpoint.
+/// endpoint. The journal guard has its own text (D99).
 const BATCH_ROW_GUARD_REJECTED: &str = "atomic batch rejected: relationship endpoint missing";
+
+/// D99: what a journaled batch answers when the region's journal is
+/// active under another cycle. The journal guard runs before the row
+/// parts, so the refusal is whole: nothing committed, and no rollback is
+/// owed for the batch.
+const JOURNAL_GUARD_REJECTED: &str =
+    "atomic batch rejected: the region's journal is active under another cycle; nothing committed";
 
 /// Encode a param value as a Cypher literal for the `CYPHER k=v` prefix the
 /// falkordb client emits (params are passed as strings and re-parsed
@@ -2605,6 +2610,11 @@ impl FalkorStorage {
     /// whole write sent again, up to [`COMMIT_ORDERING_ATTEMPTS`] attempts
     /// in all. A stale lease is classified first and is never retried, and
     /// neither is a row guard's refusal.
+    ///
+    /// D99: a journaled batch's journal guard is one of the row guards. Its
+    /// refusal is named from the store (`cycle_journal_refuses_cycle`), so
+    /// the cycle learns that the region's journal is another cycle's, not
+    /// that an endpoint is missing.
     #[allow(clippy::too_many_arguments)] // batch-commit options grew one at a time; each is a distinct guard
     async fn upsert_batch_inner(
         &self,
@@ -2645,10 +2655,47 @@ impl FalkorStorage {
                             continue;
                         }
                     }
-                    return Err(verdict.into_error(BATCH_ROW_GUARD_REJECTED));
+                    let refusal = match (verdict, journal, lease) {
+                        (EmptyCommit::RowGuard, Some((_, cycle_id)), Some(lease)) => {
+                            self.journal_or_row_guard_refusal(lease, cycle_id).await?
+                        }
+                        _ => BATCH_ROW_GUARD_REJECTED,
+                    };
+                    return Err(verdict.into_error(refusal));
                 }
             }
         }
+    }
+
+    /// D99: a journaled batch that returned no row under a current lease
+    /// was stopped by its endpoint guard or by its journal guard, which
+    /// both run before the row parts and leave the same trace: the
+    /// ordering guard passed and left the watermark at the batch's own
+    /// LSN. The journal guard's read-only twin tells them apart: a journal
+    /// under the lease that is neither Completed nor this cycle's names
+    /// the journal; anything else names the endpoint, as the unfenced
+    /// batch does. A journal that completes between the refusal and this
+    /// read can misname a journal refusal as the endpoint's; it is still
+    /// named and never retried.
+    async fn journal_or_row_guard_refusal(
+        &self,
+        lease: &OwnerLease,
+        cycle_id: &str,
+    ) -> Result<&'static str, StorageError> {
+        let lease_key =
+            serde_json::to_string(&lease.key).map_err(|e| StorageError::Backend(e.to_string()))?;
+        let refuses = self
+            .run_template(
+                "cycle_journal_refuses_cycle",
+                &serde_json::json!({ "lease_key": lease_key, "cycle_id": cycle_id }),
+                true,
+            )
+            .await?;
+        Ok(if refuses.is_empty() {
+            BATCH_ROW_GUARD_REJECTED
+        } else {
+            JOURNAL_GUARD_REJECTED
+        })
     }
 
     /// Every row, inverse companion, endpoint guard, and optional lease
@@ -2715,6 +2762,24 @@ impl FalkorStorage {
                 "external_ids": external_ids,
             }),
         ));
+
+        // D99: the journal guard is a row guard like the endpoint guard and
+        // runs with them, before any row part. Composed after the rows, as
+        // the fragment write's own WHERE clause, it kept the rows the
+        // earlier clauses had written and landed no fragment.
+        if let Some((_, cycle_id)) = journal {
+            let lease = lease.ok_or_else(|| {
+                StorageError::Backend("journaled batch requires an owner lease".into())
+            })?;
+            parts.push((
+                "batch_cycle_journal_guard",
+                serde_json::json!({
+                    "lease_key": serde_json::to_string(&lease.key)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?,
+                    "cycle_id": cycle_id,
+                }),
+            ));
+        }
 
         for m in ms {
             let mt_label = self
@@ -2814,6 +2879,8 @@ impl FalkorStorage {
                     .or_default()
                     .extend(lsns);
             }
+            // D99: the fragment write follows the rows it journals. Its
+            // guard (`batch_cycle_journal_guard`) already ran before them.
             parts.push((
                 "batch_cycle_journal_fragment",
                 serde_json::json!({

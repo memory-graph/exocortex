@@ -1361,6 +1361,262 @@ async fn a_current_lease_is_not_reported_stale_when_the_journal_guard_refuses() 
     s.release_lease(lease).await.unwrap();
 }
 
+// ---- D99: a journaled batch refused by its journal guard writes nothing ----
+
+/// D99: the text a journaled batch answers when the region's journal is
+/// active under another cycle.
+const JOURNAL_GUARD_REJECTED: &str =
+    "atomic batch rejected: the region's journal is active under another cycle; nothing committed";
+
+/// D99: under a held lease whose region carries cycle A's Active journal, a
+/// batch journaled for cycle B is refused by the journal guard — and
+/// nothing of it lands. The guard used to be the fragment write's own
+/// WHERE clause, composed after the row parts; the store kept the rows the
+/// earlier clauses had written and landed no fragment, so the batch was
+/// durable, unjournaled, and believed refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journaled_batch_refused_by_the_journal_guard_writes_nothing() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_journaled_batch_refused_by_the_journal_guard_writes_nothing: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("journal_fragment_guard").await;
+    let ontology = exocortex_kernel::Ontology::from_packs(vec![pack_def()]).unwrap();
+    // Cycle A journals one row and stays Active under the lease.
+    let a_probe = mem(71);
+    let a_prepared = FencedRestore {
+        created_memories: vec![a_probe.clone()],
+        ..FencedRestore::default()
+    };
+    s.upsert_batch_fenced_journaled(&[a_probe.clone()], &[], &a_prepared, "cycle-a", &lease)
+        .await
+        .unwrap();
+    let journal_a = s
+        .get_active_cycle_journal(&lease.key)
+        .await
+        .unwrap()
+        .expect("cycle A's journal is active");
+    assert_eq!(journal_a.cycle_id.as_str(), "cycle-a");
+    let fragments_before = journal_fragment_count(&s, &lease.key).await;
+    assert_eq!(fragments_before, 1, "cycle A's one fragment");
+
+    // Cycle B's batch: one memory and one edge to an endpoint that exists
+    // (the edge's inverse companion rides along, R-T4).
+    let anchor = mem(72);
+    s.upsert_batch(&[anchor.clone()], &[]).await.unwrap();
+    let b_probe = mem(73);
+    let b_edge = rel(b_probe.id, anchor.id);
+    let b_inverse = exocortex_kernel::materialize_inverse(&ontology, &b_edge)
+        .expect("SOLVES carries an inverse companion");
+    let b_ids = [b_edge.id, b_inverse.id];
+    let b_prepared = FencedRestore {
+        created_memories: vec![b_probe.clone()],
+        ..FencedRestore::default()
+    };
+    s.take_ordering_retries_for_testing();
+    s.take_write_attempts_for_testing();
+
+    let error = s
+        .upsert_batch_fenced_journaled(
+            &[b_probe.clone()],
+            &[b_edge.clone()],
+            &b_prepared,
+            "cycle-b",
+            &lease,
+        )
+        .await
+        .expect_err("a batch under another cycle's Active journal is refused");
+
+    // Nothing of the batch landed: no row, no assertion, no edge.
+    assert!(
+        s.get_memory(&b_probe.id).await.unwrap().is_none(),
+        "the refused batch's memory row landed"
+    );
+    assert_eq!(
+        assertion_count(&s, &b_probe.id).await,
+        0,
+        "no memory assertion"
+    );
+    assert!(
+        s.get_relationships(&b_ids).await.unwrap().is_empty(),
+        "no relationship row"
+    );
+    assert_eq!(
+        relationship_assertion_counts(&s, &b_ids).await,
+        [0, 0],
+        "no relationship assertion"
+    );
+    // No fragment of cycle B's landed: the lease still carries cycle A's.
+    assert_eq!(
+        journal_fragment_count(&s, &lease.key).await,
+        fragments_before,
+        "no fragment of the refused batch landed"
+    );
+    let journal_after = s
+        .get_active_cycle_journal(&lease.key)
+        .await
+        .unwrap()
+        .expect("cycle A's journal is still the active one");
+    assert_eq!(journal_after.cycle_id.as_str(), "cycle-a");
+    assert!(!journal_after
+        .restore
+        .owned_memory_lsns
+        .contains_key(&b_probe.id));
+    assert!(!journal_after
+        .restore
+        .owned_relationship_lsns
+        .contains_key(&b_edge.id));
+    // The refusal is the journal guard's own, not a stale lease, and the
+    // batch was sent exactly once.
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if detail == JOURNAL_GUARD_REJECTED),
+        "the journal guard is named, got {error:?}"
+    );
+    assert!(
+        !matches!(&error, StorageError::FencedWriteRejected { .. }),
+        "a current lease is not reported stale"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a journal refusal is deterministic and is not retried"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        1,
+        "the refused batch was sent exactly once (R18-5)"
+    );
+    // The premise the verdict rests on: the ordering guard passed and left
+    // the watermark at the batch's own last LSN.
+    assert_eq!(
+        s.graph_committed_lsn_for_testing().await.unwrap(),
+        s.last_reserved_lsn_for_testing(),
+        "a passed ordering guard leaves the watermark at the batch's own last LSN"
+    );
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+
+    // The happy path is unchanged: once cycle A completes, the same batch
+    // under its own cycle writes its rows and its fragment.
+    s.restore_fenced(&journal_after.restore, &lease)
+        .await
+        .unwrap();
+    s.complete_cycle_journal_fenced("cycle-a", &lease)
+        .await
+        .unwrap();
+    let committed = s
+        .upsert_batch_fenced_journaled(
+            &[b_probe.clone()],
+            &[b_edge.clone()],
+            &b_prepared,
+            "cycle-b",
+            &lease,
+        )
+        .await
+        .expect("a batch under the region's own journal commits");
+    let stored = s
+        .get_memory(&b_probe.id)
+        .await
+        .unwrap()
+        .expect("its memory row landed");
+    assert_eq!(stored.lsn.value, committed.records[0].lsn);
+    assert_eq!(
+        assertion_count(&s, &b_probe.id).await,
+        1,
+        "one row from one commit"
+    );
+    assert_eq!(
+        s.get_relationships(&b_ids).await.unwrap().len(),
+        2,
+        "its edge and the companion landed"
+    );
+    let journal_b = s
+        .get_active_cycle_journal(&lease.key)
+        .await
+        .unwrap()
+        .expect("cycle B's journal is active");
+    assert_eq!(journal_b.cycle_id.as_str(), "cycle-b");
+    assert!(
+        journal_b.restore.owned_memory_lsns[&b_probe.id].contains(&committed.records[0].lsn),
+        "the fragment names the committed attempt's LSN"
+    );
+    assert_eq!(
+        journal_fragment_count(&s, &lease.key).await,
+        1,
+        "its fragment landed, and cycle A's went with its completion"
+    );
+    s.restore_fenced(&journal_b.restore, &lease).await.unwrap();
+    s.complete_cycle_journal_fenced("cycle-b", &lease)
+        .await
+        .unwrap();
+    s.release_lease(lease).await.unwrap();
+}
+
+/// D99: the journal guard's twin names the journal only when the journal
+/// is another cycle's. A journaled batch with a missing endpoint, under no
+/// journal at all, keeps the endpoint text the unfenced batch answers, and
+/// lands nothing — no row and no journal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journaled_batch_refused_by_its_endpoint_guard_keeps_the_endpoint_text() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_journaled_batch_refused_by_its_endpoint_guard_keeps_the_endpoint_text: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("journal_guard_endpoint").await;
+    let staged = mem(74);
+    let missing = MemoryId::new_v7();
+    let prepared = FencedRestore {
+        created_memories: vec![staged.clone()],
+        ..FencedRestore::default()
+    };
+    let error = s
+        .upsert_batch_fenced_journaled(
+            &[staged.clone()],
+            &[rel(staged.id, missing)],
+            &prepared,
+            "endpoint-cycle",
+            &lease,
+        )
+        .await
+        .expect_err("a relationship to a missing endpoint refuses the journaled batch");
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if detail == BATCH_ROW_GUARD_REJECTED),
+        "the endpoint guard is named, not the journal, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a row guard's refusal is never retried"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        1,
+        "the refused batch was sent exactly once (R18-5)"
+    );
+    assert!(
+        s.get_memory(&staged.id).await.unwrap().is_none(),
+        "nothing from the refused batch landed"
+    );
+    assert_eq!(assertion_count(&s, &staged.id).await, 0);
+    assert!(
+        s.get_active_cycle_journal(&lease.key)
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused batch created no journal"
+    );
+    assert_eq!(journal_fragment_count(&s, &lease.key).await, 0);
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    s.release_lease(lease).await.unwrap();
+}
+
 // ---- R18-1: a row guard's refusal is named, never retried as an ordering loss ----
 
 /// The text the unfenced batch has always answered for a missing endpoint.

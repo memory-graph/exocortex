@@ -215,6 +215,28 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // D99: a journaled batch's journal guard and its fragment write are two
+    // parts of one query. The guard runs with the row guards, before any
+    // row part, and writes nothing; the fragment write follows the rows.
+    // Composed as one part after the rows — the guard being the write's own
+    // WHERE clause — a foreign Active journal emptied only that part: the
+    // store kept the rows the earlier clauses had written and landed no
+    // fragment, so the batch was durable, unjournaled, and believed refused.
+    // Like every batch part the guard follows the separator `WITH 1 AS
+    // __batch_step`; as a query's first clause this WHERE admitted a foreign
+    // journal on FalkorDB 4.18, so it is never composed there.
+    reg!(Template {
+        id: "batch_cycle_journal_guard",
+        read_only: false,
+        required_params: &["lease_key", "cycle_id"],
+        cypher: r#"
+            OPTIONAL MATCH (existing:_CycleJournal {lease_key: $lease_key})
+            WITH existing
+            WHERE existing IS NULL OR existing.state = 'Completed'
+                  OR existing.cycle_id = $cycle_id
+        "#,
+    });
+
     reg!(Template {
         id: "batch_cycle_journal_fragment",
         read_only: false,
@@ -226,10 +248,6 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
             "restore_json"
         ],
         cypher: r#"
-            OPTIONAL MATCH (existing:_CycleJournal {lease_key: $lease_key})
-            WITH existing
-            WHERE existing IS NULL OR existing.state = 'Completed'
-                  OR existing.cycle_id = $cycle_id
             MERGE (journal:_CycleJournal {lease_key: $lease_key})
             SET journal.cycle_id = $cycle_id,
                 journal.lease_epoch = $lease_epoch,
@@ -239,6 +257,24 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
                 fragment_id: $fragment_id
             })
             SET fragment.restore_json = $restore_json
+        "#,
+    });
+
+    // D99: the read-only twin of `batch_cycle_journal_guard`: a journal the
+    // guard refuses is one that is neither Completed nor this cycle's.
+    // A journaled batch that returned no row under a current lease asks
+    // this which row guard refused — a row means the journal's. It is the
+    // positive form (MATCH, no OPTIONAL): the guard's own clause, run on
+    // its own with a RETURN, answered "admitted" for a foreign journal on
+    // FalkorDB 4.18. Change one, change both.
+    reg!(Template {
+        id: "cycle_journal_refuses_cycle",
+        read_only: true,
+        required_params: &["lease_key", "cycle_id"],
+        cypher: r#"
+            MATCH (existing:_CycleJournal {lease_key: $lease_key})
+            WHERE existing.state <> 'Completed' AND existing.cycle_id <> $cycle_id
+            RETURN 1 AS refuses
         "#,
     });
 
