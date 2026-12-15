@@ -1035,6 +1035,11 @@ pub struct PreflightWrapupInput {
     /// `project` row without its project is refused (R-T11b).
     #[serde(default)]
     pub project_id: String,
+    /// Team id: the scope a team-visible draft would be written under —
+    /// a `team` row without its team is refused (R-T11b). Absent or
+    /// empty = none; the same contract `end_session` takes.
+    #[serde(default)]
+    pub team_id: String,
     /// Proposed memory drafts.
     pub memories: Vec<crate::preflight::PreflightMemoryDraft>,
     /// Proposed edges.
@@ -1073,12 +1078,11 @@ impl Operation for PreflightWrapupOp {
             &input.memories,
             &input.edges,
             // D96: the validator judges each draft as the server would
-            // store it — under the batch's own scope. This input carries
-            // a project only, so a team-visible draft is refused with the
-            // team named: the scope cannot be expressed here.
+            // store it — under the batch's own project/team, the scope
+            // `end_session` would submit it with (R-T11b).
             crate::preflight::BatchScope {
                 project_id: &input.project_id,
-                team_id: "",
+                team_id: &input.team_id,
             },
             |id| {
                 MemoryId::parse_hex(id)

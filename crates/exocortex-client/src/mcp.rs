@@ -602,27 +602,34 @@ impl ExocortexMcp {
     pub async fn preflight_wrapup(
         &self,
         #[tool(param)] project_id: String,
+        // Team identifier when validating team-visible memories (absent
+        // or empty = none, the contract `end_session` takes).
+        #[tool(param)] team_id: Option<String>,
         #[tool(param)] memories: Vec<MemoryDraftInput>,
         #[tool(param)] edges: Vec<EdgeHintInput>,
     ) -> Result<String, String> {
         let cache = self.cache.clone();
         let org = self.org.to_string();
-        // The proposed batch's project joins the LOOKUP scope — the same
-        // widening end_session's self-preflight applies — so a cross-batch
-        // edge target in the batch's own project resolves.
+        // The proposed batch's project/team joins the LOOKUP scope — the
+        // same widening end_session's self-preflight applies — so a
+        // cross-batch edge target in the batch's own scope resolves.
         let mut vc = self.effective_vc();
         if !project_id.is_empty() && !vc.project_ids.iter().any(|p| p.as_str() == project_id) {
             vc.project_ids.push(project_id.clone().into());
         }
+        let team_id = team_id.unwrap_or_default();
+        if !team_id.is_empty() && !vc.team_ids.iter().any(|id| id.as_str() == team_id) {
+            vc.team_ids.push(team_id.as_str().into());
+        }
         // D96: the validator judges each draft under the batch's own
-        // scope (this tool's input carries a project, never a team).
+        // project/team, the scope `end_session` would submit it with.
         let result = crate::preflight::validate_batch(
             &self.ontology,
             &memories,
             &edges,
             crate::preflight::BatchScope {
                 project_id: &project_id,
-                team_id: "",
+                team_id: &team_id,
             },
             |id| {
                 let id = exocortex_kernel::MemoryId::parse_hex(id)?;

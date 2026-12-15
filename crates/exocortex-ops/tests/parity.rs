@@ -1632,30 +1632,31 @@ async fn preflight_wrapup_validates_under_the_batch_scope() {
         .into_iter()
         .find(|e| e.name == "preflight_wrapup")
         .expect("preflight_wrapup registered");
-    let run = |project_id: &str, visibility: &str| {
-        (entry.handler)(
-            entry,
-            &ctx,
-            serde_json::json!({
-                "project_id": project_id,
-                "memories": [{
-                    "draft_key": "p",
-                    "memory_type": "Problem",
-                    "title": "Pool exhausted",
-                    "content": "The pool ran dry under load.",
-                    "visibility": visibility,
-                    "tags": []
-                }],
-                "edges": []
-            }),
-        )
+    let run = |project_id: &str, team_id: Option<&str>, visibility: &str| {
+        let mut input = serde_json::json!({
+            "project_id": project_id,
+            "memories": [{
+                "draft_key": "p",
+                "memory_type": "Problem",
+                "title": "Pool exhausted",
+                "content": "The pool ran dry under load.",
+                "visibility": visibility,
+                "tags": []
+            }],
+            "edges": []
+        });
+        // `None` sends no team_id key at all: the field is optional.
+        if let Some(team_id) = team_id {
+            input["team_id"] = serde_json::json!(team_id);
+        }
+        (entry.handler)(entry, &ctx, input)
     };
     // A project-visible draft under its project is clean.
-    let scoped = run("project-a", "project").await.unwrap();
+    let scoped = run("project-a", None, "project").await.unwrap();
     assert_eq!(scoped["would_accept"], 1, "{scoped}");
     assert_eq!(scoped["would_reject"], 0, "{scoped}");
     // R-T11b: without the project the label is refused, the scope named.
-    let unscoped = run("", "project").await.unwrap();
+    let unscoped = run("", None, "project").await.unwrap();
     assert_eq!(unscoped["would_accept"], 0, "{unscoped}");
     assert_eq!(unscoped["would_reject"], 1, "{unscoped}");
     assert_eq!(unscoped["rejections"][0]["code"], "Unknown");
@@ -1666,6 +1667,24 @@ async fn preflight_wrapup_validates_under_the_batch_scope() {
             .contains("visibility project needs its project"),
         "{unscoped}"
     );
+    // A team-visible draft needs the batch's team_id the same way.
+    let team = run("", Some("team-a"), "team").await.unwrap();
+    assert_eq!(team["would_accept"], 1, "{team}");
+    assert_eq!(team["would_reject"], 0, "{team}");
+    let no_team = run("", None, "team").await.unwrap();
+    assert_eq!(no_team["would_accept"], 0, "{no_team}");
+    assert_eq!(no_team["would_reject"], 1, "{no_team}");
+    assert_eq!(no_team["rejections"][0]["code"], "Unknown");
+    assert!(
+        no_team["rejections"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("visibility team needs its team"),
+        "{no_team}"
+    );
+    // An empty team is no team.
+    let empty_team = run("", Some(""), "team").await.unwrap();
+    assert_eq!(empty_team["would_reject"], 1, "{empty_team}");
 }
 
 /// D4 (§24 q5): `reindex_embeddings` is admin-only and fails LOUDLY on

@@ -389,10 +389,64 @@ fn agent_tools_serve_the_documented_payload_contract() {
             .is_some_and(|s| s.contains("needs its project")),
         "the refusal names the missing scope: {unscoped}"
     );
+    // A team-visible draft likewise: with the batch's team_id it passes;
+    // with the team_id absent it is refused naming the team.
+    let team_draft = |title: &str| {
+        let mut d = draft("p", "Problem", title, "body");
+        d["visibility"] = serde_json::json!("team");
+        d
+    };
+    c.send_all(&[call(
+        20,
+        "exocortex.preflight_wrapup",
+        serde_json::json!({
+            "project_id": "",
+            "team_id": "team-a",
+            "memories": [team_draft("Pool exhausted under the team")],
+            "edges": []
+        }),
+    )]);
+    let scoped_team = payload(&c.read_line());
+    assert_eq!(
+        scoped_team["would_accept"].as_u64(),
+        Some(1),
+        "{scoped_team}"
+    );
+    assert_eq!(
+        scoped_team["would_reject"].as_u64(),
+        Some(0),
+        "{scoped_team}"
+    );
+    c.send_all(&[call(
+        21,
+        "exocortex.preflight_wrapup",
+        serde_json::json!({
+            "project_id": "",
+            "memories": [team_draft("Pool exhausted with no team")],
+            "edges": []
+        }),
+    )]);
+    let unscoped_team = payload(&c.read_line());
+    assert_eq!(
+        unscoped_team["would_reject"].as_u64(),
+        Some(1),
+        "{unscoped_team}"
+    );
+    assert_eq!(
+        unscoped_team["rejections"][0]["code"].as_str(),
+        Some("Unknown"),
+        "{unscoped_team}"
+    );
+    assert!(
+        unscoped_team["rejections"][0]["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("needs its team")),
+        "the refusal names the missing scope: {unscoped_team}"
+    );
 
     // -- playbook_version: one version string, both content hashes.
     c.send_all(&[call(
-        20,
+        22,
         "exocortex.playbook_version",
         serde_json::json!({}),
     )]);

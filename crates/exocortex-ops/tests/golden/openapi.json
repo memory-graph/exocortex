@@ -760,6 +760,11 @@
                     "default": "",
                     "description": "Project id: the scope the batch would be written under. It widens the lookup (R12-45) and backs a project-visible draft — a `project` row without its project is refused (R-T11b).",
                     "type": "string"
+                  },
+                  "team_id": {
+                    "default": "",
+                    "description": "Team id: the scope a team-visible draft would be written under — a `team` row without its team is refused (R-T11b). Absent or empty = none; the same contract `end_session` takes.",
+                    "type": "string"
                   }
                 },
                 "required": [
