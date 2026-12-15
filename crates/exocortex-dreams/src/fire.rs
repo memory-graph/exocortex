@@ -20,6 +20,16 @@ pub const DREAMS_QUEUE_MAX: u64 = 1000;
 /// at or above it the preference yields and the backlog still runs.
 pub const QUIET_HOURS_BACKLOG_MIN: u64 = 32;
 
+/// D95: a failed cycle's fire is deferred into the durable deferred set
+/// instead of being requeued at once, so a region that keeps failing is
+/// retried after this many seconds, then twice that, and so on. An
+/// immediate requeue re-fired the region as fast as the drainer ran, and
+/// every attempt minted a new lease epoch.
+const FAILED_FIRE_RETRY_BASE_SECS: u64 = 1;
+
+/// D95: the growing retry delay stops here.
+const FAILED_FIRE_RETRY_MAX_SECS: u64 = 30;
+
 const ENQUEUE_BOUNDED_LUA: &str = r#"
 local key = KEYS[1]
 local deferred = KEYS[2]
@@ -144,6 +154,7 @@ if ARGV[2] == '1' then
     retry_memories = memories
     retry_edges = edges
     redis.call('HSET', counters, 'memories', memories, 'edges', edges, 'last_success', ARGV[5])
+    redis.call('HDEL', counters, 'failed_attempts')
 end
 redis.call('HDEL', counters, 'pending')
 local elapsed = math.max(0, tonumber(ARGV[5]) - tonumber(redis.call('HGET', counters, 'last_success') or ARGV[5]))
@@ -166,6 +177,12 @@ local payload = cjson.encode({
     },
     fire_id = ARGV[15]
 })
+if ARGV[2] == '0' then
+    local attempts = redis.call('HINCRBY', counters, 'failed_attempts', 1)
+    local delay = math.min(tonumber(ARGV[17]) * 2 ^ math.min(attempts - 1, 30), tonumber(ARGV[18]))
+    redis.call('ZADD', deferred, tonumber(ARGV[5]) + delay + 1, payload)
+    return {memories, edges, 4}
+end
 redis.call('RPUSH', queue, payload)
 return {memories, edges, 2}
 "#;
@@ -260,7 +277,9 @@ pub enum AcknowledgeOutcome {
     Stale,
     /// The notification was acknowledged without another due fire.
     Acknowledged(RegionWriteCounters),
-    /// Retained counters were atomically queued for another cycle.
+    /// Retained counters were atomically queued for another cycle: at once
+    /// after a success with more work due, or deferred with a growing delay
+    /// after a failure (D95).
     Requeued(RegionWriteCounters),
     /// Retained counters remain durable, but the follow-up fire was dropped.
     Dropped(RegionWriteCounters),
@@ -605,6 +624,11 @@ impl RedisFireQueue {
     /// Acknowledge a distributed notification by its unique pending token.
     /// Success subtracts exactly the fired snapshot; failure retains it. Both
     /// paths atomically decide whether the retained counters need one retry.
+    ///
+    /// D95: a failed cycle's retry is deferred with a growing delay (one
+    /// second, then two, up to thirty) rather than requeued at once; the
+    /// attempt count lives in the region's counter hash, so the schedule
+    /// needs no new key and survives a restart. A success resets it.
     pub async fn acknowledge(
         &mut self,
         notification: &FireMessage,
@@ -666,6 +690,8 @@ impl RedisFireQueue {
             // cycle's post-fire writes instead receive a fresh identity.
             .arg(retry_fire_id)
             .arg(payload)
+            .arg(FAILED_FIRE_RETRY_BASE_SECS)
+            .arg(FAILED_FIRE_RETRY_MAX_SECS)
             .invoke_async(&mut self.conn)
             .await?;
         let counters = RegionWriteCounters {
@@ -675,7 +701,9 @@ impl RedisFireQueue {
         };
         Ok(match values.2 {
             1 => AcknowledgeOutcome::Acknowledged(counters),
-            2 => AcknowledgeOutcome::Requeued(counters),
+            // 4 is a failed cycle's deferred retry (D95): the same retained
+            // counters, due after its growing delay.
+            2 | 4 => AcknowledgeOutcome::Requeued(counters),
             3 => {
                 metrics::counter!(
                     "exocortex_dreams_queue_dropped_total",

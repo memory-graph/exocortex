@@ -873,6 +873,23 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         "#,
     });
 
+    // D95: the read-only twin of `lease_fence_guard`, same WHERE clause —
+    // change one, change both. A compound write that returned no row asks
+    // this whether the lease is still current before naming the guard that
+    // refused; the guard itself returns no row either way.
+    reg!(Template {
+        id: "lease_current",
+        read_only: true,
+        required_params: &["lease_key", "token", "epoch", "now_ms"],
+        cypher: r#"
+            MATCH (l:_ExocortexLease {lease_key: $lease_key})
+            WHERE l.token = $token
+              AND l.epoch = $epoch
+              AND l.expires_at_ms > $now_ms
+            RETURN l.epoch AS epoch
+        "#,
+    });
+
     // Run before any batch mutation. Endpoints supplied by the batch are
     // excluded by the adapter; every remaining id must already exist or the
     // pipeline produces no row and therefore performs no writes.

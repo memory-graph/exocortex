@@ -25,6 +25,61 @@ async fn isolated_queue(org: &str) -> Option<(redis::Client, RedisFireQueue, Str
     Some((client, queue, key))
 }
 
+/// D95: a failed cycle's fire is not back on the ready queue. It is the one
+/// member of the durable deferred set, due at the returned whole-second
+/// timestamp.
+async fn deferred_retry(inspect: &mut redis::aio::ConnectionManager, key: &str) -> (String, i64) {
+    let ready: u64 = redis::cmd("LLEN")
+        .arg(key)
+        .query_async(inspect)
+        .await
+        .unwrap();
+    assert_eq!(ready, 0, "D95: a failed cycle is not requeued at once");
+    let members: Vec<String> = redis::cmd("ZRANGE")
+        .arg(format!("{key}:deferred"))
+        .arg(0)
+        .arg(-1)
+        .query_async(inspect)
+        .await
+        .unwrap();
+    assert_eq!(members.len(), 1, "exactly one deferred retry is durable");
+    let score: f64 = redis::cmd("ZSCORE")
+        .arg(format!("{key}:deferred"))
+        .arg(&members[0])
+        .query_async(inspect)
+        .await
+        .unwrap();
+    (members[0].clone(), score as i64)
+}
+
+/// A suite that names its org fixed keeps its counters under a fixed key,
+/// and cleans up only when it passes: a failed run leaves them behind for
+/// the next one. Start from none.
+async fn reset_region_counters(client: &redis::Client, region: &RegionKey) {
+    let mut inspect = client
+        .get_connection_manager()
+        .await
+        .expect("reset Redis connection");
+    let counters = format!(
+        "exocortex:dreams:counters:{}",
+        serde_json::to_string(region).unwrap()
+    );
+    let _: u64 = redis::cmd("DEL")
+        .arg(&counters)
+        .arg(format!("{counters}:processed-events"))
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+}
+
+/// Sleep past a deferred retry's due time.
+async fn wait_until_due(score: i64) {
+    let now = chrono::Utc::now();
+    let due_in =
+        score as f64 - (now.timestamp() as f64 + now.timestamp_subsec_nanos() as f64 / 1e9);
+    tokio::time::sleep(Duration::from_secs_f64((due_in + 0.3).max(0.0))).await;
+}
+
 #[tokio::test]
 async fn queue_atomically_caps_at_one_thousand_and_drops_newest() {
     let Some((client, mut queue, key)) = isolated_queue("org").await else {
@@ -205,6 +260,7 @@ async fn shared_counters_coalesce_and_acknowledge_exact_fired_snapshot() {
         project: "shared-project".into(),
         memory_type: 3,
     };
+    reset_region_counters(&client, &region).await;
     let trigger = DreamsTrigger {
         memory_threshold: 2,
         edge_threshold: u32::MAX,
@@ -268,6 +324,13 @@ async fn shared_counters_coalesce_and_acknowledge_exact_fired_snapshot() {
             .unwrap(),
         AcknowledgeOutcome::Requeued(c) if c.memories_since_last_cycle == 2
     ));
+    // D95: the failed cycle waits in the deferred set before it is retried.
+    let mut inspect = client
+        .get_connection_manager()
+        .await
+        .expect("second Redis connection");
+    let (_, due) = deferred_retry(&mut inspect, &key).await;
+    wait_until_due(due).await;
     let retry = match queue.drain(Duration::from_secs(1)).await.unwrap() {
         DrainResult::Ready(notification) => notification,
         other => panic!("expected retry notification, got {other:?}"),
@@ -285,10 +348,6 @@ async fn shared_counters_coalesce_and_acknowledge_exact_fired_snapshot() {
         AcknowledgeOutcome::Acknowledged(c) if c.memories_since_last_cycle == 0
     ));
 
-    let mut inspect = client
-        .get_connection_manager()
-        .await
-        .expect("second Redis connection");
     let counter_key = format!(
         "exocortex:dreams:counters:{}",
         serde_json::to_string(&region).unwrap()
@@ -313,6 +372,7 @@ async fn ambiguous_success_retry_preserves_post_fire_writes() {
         project: "snapshot-project".into(),
         memory_type: 3,
     };
+    reset_region_counters(&client, &region).await;
     let trigger = DreamsTrigger {
         memory_threshold: 1,
         edge_threshold: u32::MAX,
@@ -344,6 +404,13 @@ async fn ambiguous_success_retry_preserves_post_fire_writes() {
             .unwrap(),
         AcknowledgeOutcome::Requeued(c) if c.memories_since_last_cycle == 3
     ));
+    // D95: the ambiguous retry is deferred like every failed cycle's.
+    let mut inspect = client
+        .get_connection_manager()
+        .await
+        .expect("second Redis connection");
+    let (_, due) = deferred_retry(&mut inspect, &key).await;
+    wait_until_due(due).await;
     let retry = match queue.drain(Duration::from_secs(1)).await.unwrap() {
         DrainResult::Ready(notification) => notification,
         other => panic!("expected ambiguous retry, got {other:?}"),
@@ -364,10 +431,6 @@ async fn ambiguous_success_retry_preserves_post_fire_writes() {
     assert_ne!(follow_up.fire_id, original.fire_id);
     assert_eq!(follow_up.fired_at.unwrap().memories_since_last_cycle, 1);
 
-    let mut inspect = client
-        .get_connection_manager()
-        .await
-        .expect("second Redis connection");
     let counter_key = format!(
         "exocortex:dreams:counters:{}",
         serde_json::to_string(&region).unwrap()
@@ -1134,6 +1197,10 @@ async fn counters_and_failed_cycle_survive_standalone_queue_restarts() {
             .unwrap(),
         AcknowledgeOutcome::Requeued(c) if c.memories_since_last_cycle == 2
     ));
+    // D95: the failed cycle is deferred, and the deferral is durable: a
+    // later process finds it in the deferred set, not on the ready queue.
+    let mut inspect = client.get_connection_manager().await.unwrap();
+    let (_, due) = deferred_retry(&mut inspect, &key).await;
     drop(third_process);
 
     let fourth_connection = client.get_connection_manager().await.unwrap();
@@ -1143,6 +1210,18 @@ async fn counters_and_failed_cycle_survive_standalone_queue_restarts() {
         &org,
         key.clone(),
     );
+    let left = due as f64 - chrono::Utc::now().timestamp() as f64;
+    if left > 0.5 {
+        assert_eq!(
+            fourth_process
+                .drain(Duration::from_millis(200))
+                .await
+                .unwrap(),
+            DrainResult::TimedOut,
+            "D95: the retry is not delivered before its deferral is due"
+        );
+    }
+    wait_until_due(due).await;
     let retry = match fourth_process.drain(Duration::from_secs(1)).await.unwrap() {
         DrainResult::Ready(notification) => notification,
         other => panic!("expected failed cycle retry after restart, got {other:?}"),
@@ -1156,7 +1235,6 @@ async fn counters_and_failed_cycle_survive_standalone_queue_restarts() {
         AcknowledgeOutcome::Acknowledged(c) if c.memories_since_last_cycle == 0
     ));
 
-    let mut inspect = client.get_connection_manager().await.unwrap();
     let counter_key = format!(
         "exocortex:dreams:counters:{}",
         serde_json::to_string(&region).unwrap()
@@ -1187,4 +1265,178 @@ async fn drain_on_an_idle_queue_times_out_cleanly() {
         DrainResult::TimedOut
     );
     assert!(started.elapsed() >= Duration::from_millis(400));
+}
+
+/// D95: a failed cycle is not requeued at once. Its fire waits in the
+/// durable deferred set — the first retry a second away at least, each
+/// later one twice as far, never more than thirty seconds — under the same
+/// identity and retained counters, and a success resets the schedule.
+/// Before D95 the
+/// script pushed the fire straight back on the ready queue, so a region
+/// that kept failing was retried as fast as the drainer ran.
+#[tokio::test]
+async fn a_failed_ack_defers_the_retry_with_a_growing_bounded_delay() {
+    let Some((client, mut queue, key)) = isolated_queue("backoff-org").await else {
+        return;
+    };
+    let region = RegionKey {
+        org: "backoff-org".into(),
+        project: "backoff-project".into(),
+        memory_type: 3,
+    };
+    reset_region_counters(&client, &region).await;
+    let trigger = DreamsTrigger {
+        memory_threshold: 1,
+        edge_threshold: u32::MAX,
+        age_floor_days: u32::MAX,
+        min_interval_hours: 0,
+    };
+    assert!(matches!(
+        queue
+            .record_write(&region, 1, 0, trigger, "writer")
+            .await
+            .unwrap(),
+        RecordWriteOutcome::Queued(c) if c.memories_since_last_cycle == 1
+    ));
+    let mut inspect = client
+        .get_connection_manager()
+        .await
+        .expect("second Redis connection");
+    let deferred_key = format!("{key}:deferred");
+    let counter_key = format!(
+        "exocortex:dreams:counters:{}",
+        serde_json::to_string(&region).unwrap()
+    );
+    let mut fire_id = None;
+    // The schedule is kept in whole seconds, so each deferral is due between
+    // its nominal delay and one second more.
+    for (failures, delay) in [1i64, 2, 4, 8, 16, 30, 30, 30].into_iter().enumerate() {
+        let notification = match queue.drain(Duration::from_secs(1)).await.unwrap() {
+            DrainResult::Ready(notification) => notification,
+            other => panic!("expected the retry notification, got {other:?}"),
+        };
+        let id = notification.fire_id.clone().expect("a pending identity");
+        if failures == 0 {
+            fire_id = Some(id.clone());
+        }
+        assert_eq!(
+            Some(id.clone()),
+            fire_id,
+            "a failed cycle keeps its identity across retries"
+        );
+        let before = chrono::Utc::now().timestamp();
+        assert!(matches!(
+            queue
+                .acknowledge(&notification, false, trigger, "owner")
+                .await
+                .unwrap(),
+            AcknowledgeOutcome::Requeued(c) if c.memories_since_last_cycle == 1
+        ));
+        let (member, due) = deferred_retry(&mut inspect, &key).await;
+        let retry: FireMessage = serde_json::from_str(&member).unwrap();
+        assert_eq!(
+            retry.fire_id,
+            Some(id),
+            "the deferred retry is the same fire"
+        );
+        let (retained, fired_at) = (
+            retry.fired_at.expect("the retry carries its snapshot"),
+            notification
+                .fired_at
+                .expect("the notification carries its snapshot"),
+        );
+        assert_eq!(
+            (
+                retained.memories_since_last_cycle,
+                retained.edges_since_last_cycle
+            ),
+            (
+                fired_at.memories_since_last_cycle,
+                fired_at.edges_since_last_cycle
+            ),
+            "the exact counters are retained"
+        );
+        let left = due - before;
+        assert!(
+            (delay + 1..=delay + 2).contains(&left),
+            "failure #{} defers the retry by about {delay}s; it is due {left}s out",
+            failures + 1
+        );
+        let attempts: Option<u64> = redis::cmd("HGET")
+            .arg(&counter_key)
+            .arg("failed_attempts")
+            .query_async(&mut inspect)
+            .await
+            .unwrap();
+        assert_eq!(
+            attempts,
+            Some(failures as u64 + 1),
+            "the attempt count grows with the region's counters"
+        );
+        // Let the due time pass without a wall-clock wait: move the retry to now.
+        let _: u64 = redis::cmd("ZADD")
+            .arg(&deferred_key)
+            .arg(0)
+            .arg(&member)
+            .query_async(&mut inspect)
+            .await
+            .unwrap();
+    }
+
+    // A success settles the region and resets the schedule.
+    let notification = match queue.drain(Duration::from_secs(1)).await.unwrap() {
+        DrainResult::Ready(notification) => notification,
+        other => panic!("expected the next retry, got {other:?}"),
+    };
+    assert_eq!(notification.fire_id, fire_id);
+    assert!(matches!(
+        queue
+            .acknowledge(&notification, true, trigger, "owner")
+            .await
+            .unwrap(),
+        AcknowledgeOutcome::Acknowledged(c) if c.memories_since_last_cycle == 0
+    ));
+    let attempts: Option<u64> = redis::cmd("HGET")
+        .arg(&counter_key)
+        .arg("failed_attempts")
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
+    assert_eq!(attempts, None, "a success resets the schedule");
+
+    // The next failure starts over at the first step, under a fresh identity.
+    assert!(matches!(
+        queue
+            .record_write(&region, 1, 0, trigger, "writer")
+            .await
+            .unwrap(),
+        RecordWriteOutcome::Queued(c) if c.memories_since_last_cycle == 1
+    ));
+    let notification = match queue.drain(Duration::from_secs(1)).await.unwrap() {
+        DrainResult::Ready(notification) => notification,
+        other => panic!("expected a fresh fire, got {other:?}"),
+    };
+    assert_ne!(notification.fire_id, fire_id);
+    let before = chrono::Utc::now().timestamp();
+    assert!(matches!(
+        queue
+            .acknowledge(&notification, false, trigger, "owner")
+            .await
+            .unwrap(),
+        AcknowledgeOutcome::Requeued(_)
+    ));
+    let (_, due) = deferred_retry(&mut inspect, &key).await;
+    assert!(
+        (2..=3).contains(&(due - before)),
+        "the schedule starts over at the first step"
+    );
+
+    let _: u64 = redis::cmd("DEL")
+        .arg(&key)
+        .arg(deferred_key)
+        .arg(format!("{key}:processing"))
+        .arg(counter_key)
+        .query_async(&mut inspect)
+        .await
+        .unwrap();
 }

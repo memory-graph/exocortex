@@ -10,10 +10,11 @@ use exocortex_kernel::{
     RelationshipProperties, Visibility, LSN,
 };
 use exocortex_pack_dev_v1::pack_def;
+use exocortex_storage::falkor::COMMIT_ORDERING_ATTEMPTS;
 use exocortex_storage::types::LeaseKey;
 use exocortex_storage::{
-    CypherQuery, FalkorStorage, FencedRestore, Storage, StorageError, CHUNKED_COMMIT_ROWS,
-    MEMORY_ROW_BODIES,
+    CypherQuery, DiscoveryRecord, FalkorStorage, FencedBatchCommit, FencedRestore, RegionKey,
+    Storage, StorageError, CHUNKED_COMMIT_ROWS, MEMORY_ROW_BODIES,
 };
 use std::sync::Arc;
 
@@ -857,4 +858,447 @@ async fn rollback_pieces_weigh_memory_rows_at_the_body_budget() {
         let stored = s.get_memory(&memory.id).await.unwrap().unwrap();
         assert_eq!(stored.recorded_at, memory.recorded_at, "every row restored");
     }
+}
+
+// ---- D95: an ordering loss is named and retried, never a stale lease ----
+
+/// A graph with a sixty-second Dreams lease the caller holds.
+async fn ordering_graph(tag: &str) -> (Arc<FalkorStorage>, exocortex_storage::OwnerLease) {
+    let url = falkor_url().expect("FALKOR_URL set (checked by the itest gate)");
+    let s = Arc::new(
+        falkor_on_graph(
+            &url,
+            &format!("fencing_live_{tag}_{}", std::process::id()),
+            "fence-node",
+        )
+        .await,
+    );
+    let lease = lease_for(&s, tag, std::time::Duration::from_secs(60)).await;
+    (s, lease)
+}
+
+fn journaled_write(
+    s: Arc<FalkorStorage>,
+    memories: Vec<Memory>,
+    prepared: FencedRestore,
+    cycle_id: &'static str,
+    lease: exocortex_storage::OwnerLease,
+) -> tokio::task::JoinHandle<Result<FencedBatchCommit, StorageError>> {
+    tokio::spawn(async move {
+        s.upsert_batch_fenced_journaled(&memories, &[], &prepared, cycle_id, &lease)
+            .await
+    })
+}
+
+/// Wait for the armed write to reserve its LSNs, or name the load.
+async fn wait_for_paused_reservation(s: &FalkorStorage) {
+    tokio::time::timeout(
+        scaled(std::time::Duration::from_secs(10)),
+        s.wait_for_paused_lsn_for_testing(),
+    )
+    .await
+    .unwrap_or_else(|elapsed| {
+        panic!(
+            "the armed write reserves its LSNs before its query: {elapsed:?}; load averages {}",
+            load_averages()
+        )
+    });
+}
+
+async fn one_count(s: &FalkorStorage, template_id: &'static str, params: serde_json::Value) -> u64 {
+    s.query_cypher(&CypherQuery {
+        template_id,
+        params,
+        read_only: true,
+        deadline: Utc::now() + chrono::Duration::seconds(5),
+    })
+    .await
+    .unwrap()
+    .rows
+    .first()
+    .and_then(|row| row.get(0))
+    .and_then(serde_json::Value::as_u64)
+    .unwrap_or_else(|| panic!("{template_id} answers one count"))
+}
+
+async fn journal_fragment_count(s: &FalkorStorage, key: &LeaseKey) -> u64 {
+    one_count(
+        s,
+        "integration_cycle_journal_fragments",
+        serde_json::json!({ "lease_key": serde_json::to_string(key).unwrap() }),
+    )
+    .await
+}
+
+async fn assertion_count(s: &FalkorStorage, id: &MemoryId) -> u64 {
+    one_count(
+        s,
+        "integration_memory_assertion_count",
+        serde_json::json!({ "id": hex(&id.0) }),
+    )
+    .await
+}
+
+/// D95: a concurrent write that commits between a Dreams write's LSN
+/// reservation and its query makes the ordering guard refuse that write.
+/// The lease is current throughout, so the write re-reserves its LSNs and
+/// commits on its retry. It used to be rejected as a stale lease, which
+/// failed the whole cycle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dreams_write_that_lost_commit_ordering_is_retried_under_its_lease() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_dreams_write_that_lost_commit_ordering_is_retried_under_its_lease: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("ordering_retry").await;
+    let probe = mem(92);
+    let prepared = FencedRestore {
+        created_memories: vec![probe.clone()],
+        ..FencedRestore::default()
+    };
+
+    s.pause_next_lsn_for_testing();
+    let paused = journaled_write(
+        s.clone(),
+        vec![probe.clone()],
+        prepared,
+        "ordering-cycle",
+        lease.clone(),
+    );
+    wait_for_paused_reservation(&s).await;
+    let rival = s.upsert_batch(&[mem(93)], &[]).await.expect(
+        "a concurrent write commits a higher LSN while the Dreams write holds its reservation",
+    );
+    s.release_paused_lsn_for_testing();
+
+    let committed = paused
+        .await
+        .expect("the paused write joins")
+        .expect("a write that lost ordering under a current lease commits on its retry");
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        1,
+        "the ordering guard refused exactly the first attempt"
+    );
+    let lsn = committed.records[0].lsn;
+    assert!(lsn > rival[0].lsn, "the retry re-reserved a later LSN");
+    // The lease was current through the refusal: its holder still renews it.
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    // Exactly what the one committed attempt wrote landed.
+    let stored = s
+        .get_memory(&probe.id)
+        .await
+        .unwrap()
+        .expect("the retried write landed");
+    assert_eq!(stored.lsn.value, lsn);
+    assert_eq!(
+        assertion_count(&s, &probe.id).await,
+        1,
+        "one row from one commit"
+    );
+    let journal = s
+        .get_active_cycle_journal(&lease.key)
+        .await
+        .unwrap()
+        .expect("the journal is durable");
+    assert_eq!(journal.cycle_id.as_str(), "ordering-cycle");
+    assert_eq!(journal.lease_epoch, lease.epoch);
+    assert!(
+        journal.restore.owned_memory_lsns[&probe.id].contains(&lsn),
+        "the journal names the committed attempt's LSN"
+    );
+    assert_eq!(
+        journal_fragment_count(&s, &lease.key).await,
+        1,
+        "the refused attempt left no fragment"
+    );
+    s.restore_fenced(&journal.restore, &lease).await.unwrap();
+    s.complete_cycle_journal_fenced("ordering-cycle", &lease)
+        .await
+        .unwrap();
+    s.release_lease(lease).await.unwrap();
+}
+
+/// D95: the retry is bounded. When every attempt is overtaken the write
+/// gives up with the ordering error — still never a stale lease — and
+/// nothing from any attempt landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exhausted_ordering_retry_answers_the_ordering_error_not_a_stale_lease() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping an_exhausted_ordering_retry_answers_the_ordering_error_not_a_stale_lease: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("ordering_exhausted").await;
+    let probe = mem(94);
+    let prepared = FencedRestore {
+        created_memories: vec![probe.clone()],
+        ..FencedRestore::default()
+    };
+    s.pause_next_lsn_for_testing();
+    let paused = journaled_write(
+        s.clone(),
+        vec![probe.clone()],
+        prepared.clone(),
+        "exhausted-cycle",
+        lease.clone(),
+    );
+    for overtaken in 0..COMMIT_ORDERING_ATTEMPTS {
+        wait_for_paused_reservation(&s).await;
+        s.upsert_batch(&[mem(90 + overtaken as u8)], &[])
+            .await
+            .expect("a concurrent write takes the ordering");
+        if overtaken + 1 < COMMIT_ORDERING_ATTEMPTS {
+            // Arm the next pause before releasing, so the retry's own
+            // reservation pauses too.
+            s.pause_next_lsn_for_testing();
+        }
+        s.release_paused_lsn_for_testing();
+    }
+    let error = paused
+        .await
+        .expect("the paused write joins")
+        .expect_err("a write overtaken on every attempt gives up");
+    assert!(
+        matches!(
+            &error,
+            StorageError::Backend(detail) if detail.contains("lost graph commit ordering")
+        ),
+        "the ordering guard is named, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        (COMMIT_ORDERING_ATTEMPTS - 1) as u64,
+        "every attempt but the last was retried"
+    );
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    assert!(
+        s.get_memory(&probe.id).await.unwrap().is_none(),
+        "no attempt committed"
+    );
+    assert_eq!(assertion_count(&s, &probe.id).await, 0);
+    assert!(s
+        .get_active_cycle_journal(&lease.key)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(journal_fragment_count(&s, &lease.key).await, 0);
+    // With the store quiet again, the same write commits under the same lease.
+    s.upsert_batch_fenced_journaled(&[probe.clone()], &[], &prepared, "exhausted-cycle", &lease)
+        .await
+        .expect("the next write commits");
+    let journal = s
+        .get_active_cycle_journal(&lease.key)
+        .await
+        .unwrap()
+        .expect("the journal is durable");
+    s.restore_fenced(&journal.restore, &lease).await.unwrap();
+    s.complete_cycle_journal_fenced("exhausted-cycle", &lease)
+        .await
+        .unwrap();
+    s.release_lease(lease).await.unwrap();
+}
+
+/// D95: the lease is asked before the ordering guard. A write under a lease
+/// that lost its epoch is rejected as a stale lease even when it also lost
+/// ordering, and is never retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_lease_is_never_retried_for_a_lost_ordering() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_stale_lease_is_never_retried_for_a_lost_ordering: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, stale) = ordering_graph("ordering_stale").await;
+    // Re-election: release, then a new epoch acquires.
+    s.release_lease(stale.clone()).await.unwrap();
+    let current = s
+        .acquire_lease(&stale.key, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(current.epoch > stale.epoch);
+    let probe = mem(97);
+    let prepared = FencedRestore {
+        created_memories: vec![probe.clone()],
+        ..FencedRestore::default()
+    };
+
+    s.pause_next_lsn_for_testing();
+    let paused = journaled_write(
+        s.clone(),
+        vec![probe.clone()],
+        prepared,
+        "stale-cycle",
+        stale.clone(),
+    );
+    wait_for_paused_reservation(&s).await;
+    s.upsert_batch(&[mem(98)], &[])
+        .await
+        .expect("the stale write loses ordering as well");
+    s.release_paused_lsn_for_testing();
+
+    let error = paused
+        .await
+        .expect("the paused write joins")
+        .expect_err("a stale lease is rejected");
+    assert!(
+        matches!(
+            error,
+            StorageError::FencedWriteRejected { lease_epoch } if lease_epoch == stale.epoch
+        ),
+        "a stale lease stays a fencing rejection, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a stale lease is never retried"
+    );
+    assert!(s.get_memory(&probe.id).await.unwrap().is_none());
+    s.release_lease(current).await.unwrap();
+}
+
+/// D95: the rollback's pieces get the same treatment. A write between a
+/// piece's reservation and its query used to reject the whole rollback as a
+/// stale lease; the piece now re-reserves and the rollback completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_piece_that_lost_commit_ordering_is_retried() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_rollback_piece_that_lost_commit_ordering_is_retried: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, preimages, restore, lease) =
+        strengthened_graph("rollback_ordering", std::time::Duration::from_secs(60)).await;
+    s.pause_next_lsn_for_testing();
+    let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
+    wait_for_paused_reservation(&s).await;
+    s.upsert_batch(&[mem(252)], &[])
+        .await
+        .expect("a concurrent write takes the ordering");
+    s.release_paused_lsn_for_testing();
+
+    let records = rollback
+        .await
+        .unwrap()
+        .expect("a piece that lost ordering is retried, not rejected");
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        1,
+        "the first piece alone was refused"
+    );
+    assert_eq!(
+        records.len(),
+        preimages.len(),
+        "every row restored exactly once"
+    );
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    let ids: Vec<RelationshipId> = preimages.iter().map(|edge| edge.id).collect();
+    let restored = s.get_relationships(&ids).await.unwrap();
+    assert_eq!(restored.len(), preimages.len());
+    for edge in &restored {
+        assert_eq!(edge.properties.evidence_count, 1, "at its preimage");
+    }
+}
+
+/// D95: the journal writes carry no ordering guard, so under a current lease
+/// an empty result is the journal's own guard. It is named too, not
+/// reported as a stale lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_current_lease_is_not_reported_stale_when_the_journal_guard_refuses() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_current_lease_is_not_reported_stale_when_the_journal_guard_refuses: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("journal_guard").await;
+    let error = s
+        .complete_cycle_journal_fenced("never-journaled", &lease)
+        .await
+        .expect_err("no cycle journaled anything under this lease");
+    assert!(
+        matches!(
+            &error,
+            StorageError::Backend(detail) if detail.contains("journal is not active")
+        ),
+        "the journal guard is named, got {error:?}"
+    );
+
+    // Another cycle's journal is active for this region: settling a new
+    // cycle is refused by the journal, while the lease is current.
+    let probe = mem(99);
+    let prepared = FencedRestore {
+        created_memories: vec![probe.clone()],
+        ..FencedRestore::default()
+    };
+    s.upsert_batch_fenced_journaled(
+        &[probe.clone()],
+        &[],
+        &prepared,
+        "journal-guard-cycle",
+        &lease,
+    )
+    .await
+    .unwrap();
+    let record = DiscoveryRecord {
+        discovery_id: "journal-guard-discovery".into(),
+        region: RegionKey {
+            org: "org".into(),
+            project: "journal".into(),
+            memory_type: 3,
+        },
+        from: MemoryId([0x41; 16]),
+        to: MemoryId([0x42; 16]),
+        discovery_type: "transitive".into(),
+        quality: 0.6,
+        via_types: [1, 2],
+        discovery_cycle_id: "a-new-cycle".into(),
+        discovered_at: Utc::now(),
+    };
+    let error = s
+        .settle_dreams_cycle_fenced("a-new-cycle", std::slice::from_ref(&record), &lease)
+        .await
+        .expect_err("a settlement over another cycle's active journal is refused");
+    assert!(
+        matches!(
+            &error,
+            StorageError::Backend(detail) if detail.contains("another cycle's journal is still active")
+        ),
+        "the journal guard is named, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a journal refusal is deterministic and is not retried"
+    );
+    s.renew_lease(&lease)
+        .await
+        .expect("the lease was never stale");
+    // Recovery runs first on every acquisition; once it has, the
+    // settlement commits under the same lease.
+    let journal = s
+        .get_active_cycle_journal(&lease.key)
+        .await
+        .unwrap()
+        .expect("the old cycle's journal is still active");
+    assert_eq!(journal.cycle_id.as_str(), "journal-guard-cycle");
+    s.restore_fenced(&journal.restore, &lease).await.unwrap();
+    s.complete_cycle_journal_fenced("journal-guard-cycle", &lease)
+        .await
+        .unwrap();
+    s.settle_dreams_cycle_fenced("a-new-cycle", std::slice::from_ref(&record), &lease)
+        .await
+        .unwrap();
+    s.release_lease(lease).await.unwrap();
 }

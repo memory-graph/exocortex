@@ -102,7 +102,74 @@ pub struct FalkorStorage {
     restore_piece_paused: tokio::sync::Notify,
     #[cfg(feature = "integration")]
     restore_piece_release: tokio::sync::Notify,
+    #[cfg(feature = "integration")]
+    ordering_retries: AtomicU64,
 }
+
+/// D95: how many times a compound write that lost graph commit ordering is
+/// re-reserved and sent again before the adapter gives up with the ordering
+/// error. A lost attempt commits nothing (its query returns no row), so a
+/// retry is safe; a stale lease is never retried.
+pub const COMMIT_ORDERING_ATTEMPTS: usize = 4;
+
+/// D95: which guard refused a compound write that returned no row. The
+/// adapter used to report every empty result as a stale lease, so a write
+/// that merely lost commit ordering to a concurrent writer (an ingest or
+/// reasoning commit that reserved a later LSN reached the single-threaded
+/// store first) failed a Dreams cycle as `fenced write rejected`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyCommit {
+    /// The lease is no longer current: expired, or re-acquired (R-C3).
+    StaleLease(u64),
+    /// The LSN-ordering guard refused; nothing committed.
+    LostOrdering(u64),
+    /// The lease and ordering guards passed; a later row guard (an
+    /// endpoint, an absent row) produced no row.
+    RowGuard,
+}
+
+impl EmptyCommit {
+    /// The error the caller answers once no retry is left. `row_guard`
+    /// names the write's own row guard.
+    fn into_error(self, row_guard: &str) -> StorageError {
+        match self {
+            Self::StaleLease(lease_epoch) => StorageError::FencedWriteRejected { lease_epoch },
+            Self::LostOrdering(lsn) => ordering_loss_error(lsn),
+            Self::RowGuard => StorageError::Backend(row_guard.to_string()),
+        }
+    }
+}
+
+/// The ordering error the adapter already answers a single-row mutation
+/// that lost commit ordering with (R-S3).
+fn ordering_loss_error(lsn: u64) -> StorageError {
+    StorageError::Backend(format!("mutation LSN {lsn} lost graph commit ordering"))
+}
+
+/// The LSN a compound write's ordering guard checks: the highest LSN its
+/// parts carry, or `None` when no part is LSN-ordered. `run_atomic_parts`
+/// guards with it and D95 names the guard from the same value.
+fn ordering_guard_lsn(parts: &[(&str, serde_json::Value)]) -> Option<u64> {
+    parts
+        .iter()
+        .filter_map(|(_, values)| values.get("lsn").and_then(serde_json::Value::as_u64))
+        .max()
+}
+
+/// One attempt of a compound batch (D95).
+enum BatchAttempt {
+    /// The query returned its commit row.
+    Committed(FencedBatchCommit),
+    /// The query returned no row: a leading guard stopped it, so no row
+    /// part ran. `ordering_lsn` is the LSN its ordering guard checked, when
+    /// it has one.
+    NoRow { ordering_lsn: Option<u64> },
+}
+
+/// D95: what a compound batch answers when its lease and ordering guards
+/// passed and a later row guard (a missing relationship endpoint) emptied
+/// it. The text the unfenced batch always answered.
+const BATCH_ROW_GUARD_REJECTED: &str = "atomic batch rejected: relationship endpoint missing";
 
 /// Encode a param value as a Cypher literal for the `CYPHER k=v` prefix the
 /// falkordb client emits (params are passed as strings and re-parsed
@@ -827,6 +894,8 @@ impl FalkorStorage {
             restore_piece_paused: tokio::sync::Notify::new(),
             #[cfg(feature = "integration")]
             restore_piece_release: tokio::sync::Notify::new(),
+            #[cfg(feature = "integration")]
+            ordering_retries: AtomicU64::new(0),
         };
         let graphs = this
             .client
@@ -1634,11 +1703,99 @@ impl FalkorStorage {
             .run_graph_query(t.read_only, cypher_text, map, t.id)
             .await?;
         if let Some(lsn) = ordered_lsn.filter(|_| rows.is_empty()) {
-            return Err(StorageError::Backend(format!(
-                "mutation LSN {lsn} lost graph commit ordering"
-            )));
+            return Err(ordering_loss_error(lsn));
         }
         Ok(rows)
+    }
+
+    /// D95: is this lease still the one the store holds — same token, same
+    /// epoch, unexpired? The read-only twin of the compound writes'
+    /// `lease_fence_guard`.
+    async fn lease_is_current(&self, lease: &OwnerLease) -> Result<bool, StorageError> {
+        let rows = self
+            .run_template(
+                "lease_current",
+                &serde_json::json!({
+                    "lease_key": serde_json::to_string(&lease.key)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?,
+                    "token": lease.fencing_token.as_str(),
+                    "epoch": lease.epoch,
+                    "now_ms": Utc::now().timestamp_millis(),
+                }),
+                true,
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    /// The graph's `committed_lsn` watermark (R-S3); zero before the first
+    /// ordered commit created it.
+    async fn graph_committed_lsn(&self) -> Result<u64, StorageError> {
+        let rows = self
+            .run_template("read_committed_lsn", &serde_json::json!({}), true)
+            .await?;
+        match rows.first().and_then(|row| row.first()) {
+            None => Ok(0),
+            Some(FalkorValue::I64(value)) if *value >= 0 => Ok(*value as u64),
+            other => Err(StorageError::CorruptMetadata {
+                key: "committed_lsn",
+                detail: format!("expected one non-negative graph LSN, got {other:?}"),
+            }),
+        }
+    }
+
+    /// D95: name the guard that emptied a compound write. The lease is
+    /// asked first, because a stale lease must stay `FencedWriteRejected`
+    /// and must never be retried. With the lease current (or the write
+    /// unfenced), the watermark tells the two remaining guards apart: the
+    /// ordering guard admits a write only while the watermark is below
+    /// `ordering_lsn`, so a watermark at or past it means that guard
+    /// refused; below it the guard passed and a row guard emptied the write.
+    /// `ordering_lsn` is `None` for a write with no ordering guard.
+    async fn classify_empty_commit(
+        &self,
+        lease: Option<&OwnerLease>,
+        ordering_lsn: Option<u64>,
+    ) -> Result<EmptyCommit, StorageError> {
+        if let Some(lease) = lease {
+            if !self.lease_is_current(lease).await? {
+                return Ok(EmptyCommit::StaleLease(lease.epoch));
+            }
+        }
+        let Some(ordering_lsn) = ordering_lsn else {
+            return Ok(EmptyCommit::RowGuard);
+        };
+        Ok(if self.graph_committed_lsn().await? >= ordering_lsn {
+            EmptyCommit::LostOrdering(ordering_lsn)
+        } else {
+            EmptyCommit::RowGuard
+        })
+    }
+
+    /// D95: a fenced write with no ordering guard returned no row. Only its
+    /// lease guard or its own row guards can have emptied it: not current
+    /// stays `FencedWriteRejected`; a current lease means a row guard
+    /// refused, which the caller names through [`EmptyCommit::into_error`].
+    async fn classify_empty_fenced(&self, lease: &OwnerLease) -> Result<EmptyCommit, StorageError> {
+        Ok(if self.lease_is_current(lease).await? {
+            EmptyCommit::RowGuard
+        } else {
+            EmptyCommit::StaleLease(lease.epoch)
+        })
+    }
+
+    /// D95: count and log one re-reserved attempt, so the live log names
+    /// the ordering guard instead of a stale lease.
+    fn note_ordering_retry(&self, writer: &str, lsn: u64, attempt: usize) {
+        #[cfg(feature = "integration")]
+        self.ordering_retries.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            writer,
+            lsn,
+            attempt,
+            attempts = COMMIT_ORDERING_ATTEMPTS,
+            "compound write lost graph commit ordering to a concurrent write; nothing committed, re-reserving its LSNs"
+        );
     }
 
     /// Publish an invalidation to the org change-feed channel (§9.1).
@@ -2157,10 +2314,7 @@ impl FalkorStorage {
     ) -> Result<bool, StorageError> {
         // D46b: hold through the post-boot index-GC fork window.
         crate::fork_window::await_if_holding().await;
-        let max_lsn = parts
-            .iter()
-            .filter_map(|(_, values)| values.get("lsn").and_then(serde_json::Value::as_u64))
-            .max();
+        let max_lsn = ordering_guard_lsn(parts);
         let mut ordered_parts = Vec::with_capacity(parts.len() + usize::from(max_lsn.is_some()));
         if let Some(lsn) = max_lsn {
             ordered_parts.push(("mutation_lsn_guard", serde_json::json!({ "lsn": lsn })));
@@ -2395,10 +2549,14 @@ impl FalkorStorage {
             .map_err(|error| StorageError::Backend(error.to_string()))
     }
 
-    /// Every row, inverse companion, endpoint guard, and optional lease
-    /// guard is one compound GRAPH.QUERY. FalkorDB makes a modifying query
-    /// atomic; Redis MULTI/EXEC does not roll back an earlier command when a
-    /// later queued command fails (R6-U02).
+    /// Send a compound batch until it commits, its keyed no-op path
+    /// answers, or a guard that is not the ordering guard refuses it.
+    ///
+    /// D95: the ordering guard refuses whenever a concurrent writer that
+    /// reserved a later LSN reaches the single-threaded store first. Such
+    /// an attempt commits nothing, so the LSNs are re-reserved and the
+    /// whole write sent again, up to [`COMMIT_ORDERING_ATTEMPTS`]. A stale
+    /// lease is classified first and is never retried.
     #[allow(clippy::too_many_arguments)] // batch-commit options grew one at a time; each is a distinct guard
     async fn upsert_batch_inner(
         &self,
@@ -2410,6 +2568,55 @@ impl FalkorStorage {
         publication_claim_token: Option<&str>,
         audit: Option<&AuditEvent>,
     ) -> Result<Option<FencedBatchCommit>, StorageError> {
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            match self
+                .upsert_batch_attempt(
+                    ms,
+                    rs,
+                    lease,
+                    journal,
+                    import_key,
+                    publication_claim_token,
+                    audit,
+                )
+                .await?
+            {
+                BatchAttempt::Committed(committed) => return Ok(Some(committed)),
+                BatchAttempt::NoRow { ordering_lsn } => {
+                    if import_key.is_some() {
+                        // The keyed import path reads an empty result itself.
+                        return Ok(None);
+                    }
+                    let verdict = self.classify_empty_commit(lease, ordering_lsn).await?;
+                    if let EmptyCommit::LostOrdering(lsn) = verdict {
+                        if attempt < COMMIT_ORDERING_ATTEMPTS {
+                            self.note_ordering_retry("upsert_batch", lsn, attempt);
+                            continue;
+                        }
+                    }
+                    return Err(verdict.into_error(BATCH_ROW_GUARD_REJECTED));
+                }
+            }
+        }
+    }
+
+    /// Every row, inverse companion, endpoint guard, and optional lease
+    /// guard is one compound GRAPH.QUERY. FalkorDB makes a modifying query
+    /// atomic; Redis MULTI/EXEC does not roll back an earlier command when a
+    /// later queued command fails (R6-U02).
+    #[allow(clippy::too_many_arguments)] // batch-commit options grew one at a time; each is a distinct guard
+    async fn upsert_batch_attempt(
+        &self,
+        ms: &[Memory],
+        rs: &[Relationship],
+        lease: Option<&OwnerLease>,
+        journal: Option<(&FencedRestore, &str)>,
+        import_key: Option<&str>,
+        publication_claim_token: Option<&str>,
+        audit: Option<&AuditEvent>,
+    ) -> Result<BatchAttempt, StorageError> {
         // D46b: hold through the post-boot index-GC fork window.
         crate::fork_window::await_if_holding().await;
         // R-T4 inverse companions join the same transaction.
@@ -2426,7 +2633,8 @@ impl FalkorStorage {
         let mut invalidations = Vec::with_capacity(total);
         let mut next = block.start;
 
-        if let Some(last_lsn) = block.end.checked_sub(1) {
+        let ordering_lsn = block.end.checked_sub(1);
+        if let Some(last_lsn) = ordering_lsn {
             parts.push(("mutation_lsn_guard", serde_json::json!({ "lsn": last_lsn })));
         }
 
@@ -2610,17 +2818,7 @@ impl FalkorStorage {
             .await?;
         let query_committed = !rows.is_empty();
         if !query_committed {
-            if import_key.is_some() {
-                return Ok(None);
-            }
-            return match lease {
-                Some(lease) => Err(StorageError::FencedWriteRejected {
-                    lease_epoch: lease.epoch,
-                }),
-                None => Err(StorageError::Backend(
-                    "atomic batch rejected: relationship endpoint missing".into(),
-                )),
-            };
+            return Ok(BatchAttempt::NoRow { ordering_lsn });
         }
 
         if let (Some((_, cycle_id)), Some(lease)) = (journal, lease) {
@@ -2638,7 +2836,7 @@ impl FalkorStorage {
         } else {
             self.publish_batch(&invalidations).await;
         }
-        Ok(Some(committed))
+        Ok(BatchAttempt::Committed(committed))
     }
 
     async fn commit_ingest_batch_inner(
@@ -3778,27 +3976,42 @@ impl Storage for FalkorStorage {
         discovery: &DiscoveryRecord,
         lease: &OwnerLease,
     ) -> Result<(), StorageError> {
-        let lsn = self.next_lsn().await?;
-        let mut params = Self::discovery_create_params(discovery, lsn)?;
-        let serde_json::Value::Object(ref mut values) = params else {
-            unreachable!("discovery params are an object")
-        };
-        values.insert(
-            "lease_key".into(),
-            serde_json::to_string(&lease.key)
-                .map_err(|error| StorageError::Backend(error.to_string()))?
-                .into(),
-        );
-        values.insert("token".into(), lease.fencing_token.as_str().into());
-        values.insert("epoch".into(), lease.epoch.into());
-        values.insert("now_ms".into(), Utc::now().timestamp_millis().into());
-        let rows = self
-            .run_template("fenced_discovery_record_store", &params, false)
-            .await?;
-        if rows.is_empty() {
-            return Err(StorageError::FencedWriteRejected {
-                lease_epoch: lease.epoch,
-            });
+        // D95: the template guards the lease, then the LSN order, so an
+        // empty result is classified and an ordering loss re-reserved and
+        // retried like every other fenced compound write.
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let lsn = self.next_lsn().await?;
+            let mut params = Self::discovery_create_params(discovery, lsn)?;
+            let serde_json::Value::Object(ref mut values) = params else {
+                unreachable!("discovery params are an object")
+            };
+            values.insert(
+                "lease_key".into(),
+                serde_json::to_string(&lease.key)
+                    .map_err(|error| StorageError::Backend(error.to_string()))?
+                    .into(),
+            );
+            values.insert("token".into(), lease.fencing_token.as_str().into());
+            values.insert("epoch".into(), lease.epoch.into());
+            values.insert("now_ms".into(), Utc::now().timestamp_millis().into());
+            let rows = self
+                .run_template("fenced_discovery_record_store", &params, false)
+                .await?;
+            if !rows.is_empty() {
+                break;
+            }
+            match self.classify_empty_commit(Some(lease), Some(lsn)).await? {
+                EmptyCommit::LostOrdering(lsn) if attempt < COMMIT_ORDERING_ATTEMPTS => {
+                    self.note_ordering_retry("fenced discovery record store", lsn, attempt);
+                }
+                verdict => {
+                    return Err(verdict.into_error(
+                        "fenced discovery record store returned no row under a current lease; nothing committed",
+                    ));
+                }
+            }
         }
         match self.store_discovery(discovery).await {
             Ok(()) => Ok(()),
@@ -4717,9 +4930,12 @@ impl Storage for FalkorStorage {
             )
             .await?;
         if rows.is_empty() {
-            return Err(StorageError::FencedWriteRejected {
-                lease_epoch: lease.epoch,
-            });
+            // D95: this template has no ordering guard, so the lease probe
+            // decides — a current lease means the journal is not this
+            // cycle's active one.
+            return Err(self.classify_empty_fenced(lease).await?.into_error(
+                "Dreams cycle journal is not active for this cycle; nothing committed",
+            ));
         }
         Ok(())
     }
@@ -4837,9 +5053,13 @@ impl Storage for FalkorStorage {
                     return Err(StorageError::ProposalMismatch);
                 }
             }
-            return Err(StorageError::FencedWriteRejected {
-                lease_epoch: lease.epoch,
-            });
+            // D95: the settlement advances the watermark without guarding
+            // on it, so it cannot lose ordering. The lease probe decides:
+            // a current lease means another cycle's journal is still
+            // active for this region.
+            return Err(self.classify_empty_fenced(lease).await?.into_error(
+                "Dreams cycle settlement refused: another cycle's journal is still active; nothing committed",
+            ));
         }
         match self.drain_discovery_outbox().await {
             Ok(()) => Ok(()),
@@ -4866,63 +5086,77 @@ impl Storage for FalkorStorage {
     ) -> Result<CommitRecord, StorageError> {
         // D46b: hold through the post-boot index-GC fork window.
         crate::fork_window::await_if_holding().await;
-        let lsn = self.next_lsn().await?;
-        let now = Utc::now();
-        let props_json = match self.get_memory(id).await? {
-            Some(mut m) => {
-                m.valid_until = Some(now);
-                FalkorStorage::props_json(&m, lsn)
+        // D95: an ordering loss re-reserves the LSN and resends the delete;
+        // a stale lease and the absent-row guard are named, not retried.
+        let mut attempt = 0usize;
+        let (lsn, now) = loop {
+            attempt += 1;
+            let lsn = self.next_lsn().await?;
+            let now = Utc::now();
+            let props_json = match self.get_memory(id).await? {
+                Some(mut m) => {
+                    m.valid_until = Some(now);
+                    FalkorStorage::props_json(&m, lsn)
+                }
+                None => String::new(),
+            };
+            let parts = [
+                ("mutation_lsn_guard", serde_json::json!({ "lsn": lsn })),
+                (
+                    "lease_fence_guard",
+                    serde_json::json!({
+                        "lease_key": serde_json::to_string(&lease.key)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?,
+                        "token": lease.fencing_token.as_str(),
+                        "epoch": lease.epoch,
+                        "now_ms": Utc::now().timestamp_millis(),
+                    }),
+                ),
+                (
+                    "batch_soft_delete_memory",
+                    serde_json::json!({
+                        "id": hex(&id.0),
+                        "now": now.to_rfc3339(),
+                        "lsn": lsn,
+                        "props_json": props_json,
+                    }),
+                ),
+            ];
+            let mut params = Vec::new();
+            let mut bodies = Vec::new();
+            for (index, (template, values)) in parts.iter().enumerate() {
+                let (body, mut bound) =
+                    self.namespaced_template(template, values, &format!("d{index}"))?;
+                bodies.push(body);
+                params.append(&mut bound);
             }
-            None => String::new(),
+            params.sort_by(|a, b| a.0.cmp(&b.0));
+            let prefix = params
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = format!(
+                "CYPHER {prefix} WITH 1 AS __delete_step\n{}\nRETURN 1 AS committed",
+                bodies.join("\nWITH 1 AS __delete_step\n")
+            );
+            let rows = self
+                .run_graph_query(false, text, HashMap::new(), "atomic fenced delete failed")
+                .await?;
+            if !rows.is_empty() {
+                break (lsn, now);
+            }
+            match self.classify_empty_commit(Some(lease), Some(lsn)).await? {
+                EmptyCommit::LostOrdering(lsn) if attempt < COMMIT_ORDERING_ATTEMPTS => {
+                    self.note_ordering_retry("fenced delete", lsn, attempt);
+                }
+                verdict => {
+                    return Err(verdict.into_error(
+                        "fenced delete rejected: the memory row is absent; nothing committed",
+                    ));
+                }
+            }
         };
-        let parts = [
-            ("mutation_lsn_guard", serde_json::json!({ "lsn": lsn })),
-            (
-                "lease_fence_guard",
-                serde_json::json!({
-                    "lease_key": serde_json::to_string(&lease.key)
-                        .map_err(|e| StorageError::Backend(e.to_string()))?,
-                    "token": lease.fencing_token.as_str(),
-                    "epoch": lease.epoch,
-                    "now_ms": Utc::now().timestamp_millis(),
-                }),
-            ),
-            (
-                "batch_soft_delete_memory",
-                serde_json::json!({
-                    "id": hex(&id.0),
-                    "now": now.to_rfc3339(),
-                    "lsn": lsn,
-                    "props_json": props_json,
-                }),
-            ),
-        ];
-        let mut params = Vec::new();
-        let mut bodies = Vec::new();
-        for (index, (template, values)) in parts.iter().enumerate() {
-            let (body, mut bound) =
-                self.namespaced_template(template, values, &format!("d{index}"))?;
-            bodies.push(body);
-            params.append(&mut bound);
-        }
-        params.sort_by(|a, b| a.0.cmp(&b.0));
-        let prefix = params
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let text = format!(
-            "CYPHER {prefix} WITH 1 AS __delete_step\n{}\nRETURN 1 AS committed",
-            bodies.join("\nWITH 1 AS __delete_step\n")
-        );
-        let rows = self
-            .run_graph_query(false, text, HashMap::new(), "atomic fenced delete failed")
-            .await?;
-        if rows.is_empty() {
-            return Err(StorageError::FencedWriteRejected {
-                lease_epoch: lease.epoch,
-            });
-        }
         self.publish(Invalidation::MemoryDeleted { id: *id, lsn })
             .await;
         Ok(CommitRecord {
@@ -4952,34 +5186,58 @@ impl Storage for FalkorStorage {
             // lease check. A block held across earlier pieces is overtaken by
             // any concurrent write's higher LSN, and the ordering guard then
             // drops every later piece as if the lease were stale.
-            let block = self.next_lsn_block(piece.len()).await?;
-            let now = Utc::now();
-            let mut parts = vec![(
-                "lease_fence_guard",
-                serde_json::json!({
-                    "lease_key": serde_json::to_string(&lease.key)
-                        .map_err(|error| StorageError::Backend(error.to_string()))?,
-                    "token": lease.fencing_token.as_str(),
-                    "epoch": lease.epoch,
-                    "now_ms": now.timestamp_millis(),
-                }),
-            )];
-            for (offset, row) in rows[piece.clone()].iter().enumerate() {
-                let lsn = block.start + offset as u64;
-                parts.extend(row.parts(self, lsn)?);
-                records.push(CommitRecord {
-                    lsn,
-                    committed_at: now,
-                    node_id: None,
-                    edge_id: None,
-                });
-                invalidations.push(row.invalidation(lsn));
-            }
-            if !self.run_atomic_parts(&parts).await? {
-                return Err(StorageError::FencedWriteRejected {
-                    lease_epoch: lease.epoch,
-                });
-            }
+            //
+            // D95: a write that lands between a piece's reservation and its
+            // query empties that one piece the same way. Nothing committed,
+            // so the piece re-reserves and is sent again; the lease is asked
+            // first and a stale one is never retried.
+            let mut attempt = 0usize;
+            let (block, piece_records, piece_invalidations) = loop {
+                attempt += 1;
+                let block = self.next_lsn_block(piece.len()).await?;
+                let now = Utc::now();
+                let mut parts = vec![(
+                    "lease_fence_guard",
+                    serde_json::json!({
+                        "lease_key": serde_json::to_string(&lease.key)
+                            .map_err(|error| StorageError::Backend(error.to_string()))?,
+                        "token": lease.fencing_token.as_str(),
+                        "epoch": lease.epoch,
+                        "now_ms": now.timestamp_millis(),
+                    }),
+                )];
+                let mut piece_records = Vec::with_capacity(piece.len());
+                let mut piece_invalidations = Vec::with_capacity(piece.len());
+                for (offset, row) in rows[piece.clone()].iter().enumerate() {
+                    let lsn = block.start + offset as u64;
+                    parts.extend(row.parts(self, lsn)?);
+                    piece_records.push(CommitRecord {
+                        lsn,
+                        committed_at: now,
+                        node_id: None,
+                        edge_id: None,
+                    });
+                    piece_invalidations.push(row.invalidation(lsn));
+                }
+                if self.run_atomic_parts(&parts).await? {
+                    break (block, piece_records, piece_invalidations);
+                }
+                match self
+                    .classify_empty_commit(Some(lease), ordering_guard_lsn(&parts))
+                    .await?
+                {
+                    EmptyCommit::LostOrdering(lsn) if attempt < COMMIT_ORDERING_ATTEMPTS => {
+                        self.note_ordering_retry("rollback piece", lsn, attempt);
+                    }
+                    verdict => {
+                        return Err(verdict.into_error(
+                            "rollback piece rejected by a row guard; nothing committed",
+                        ));
+                    }
+                }
+            };
+            records.extend(piece_records);
+            invalidations.extend(piece_invalidations);
             self.pause_after_restore_piece(index + 1).await;
             span = Some(match span {
                 None => block.clone(),
@@ -5256,16 +5514,14 @@ impl FalkorStorage {
     #[cfg(feature = "integration")]
     #[doc(hidden)]
     pub async fn graph_committed_lsn_for_testing(&self) -> Result<u64, StorageError> {
-        let rows = self
-            .run_template("read_committed_lsn", &serde_json::json!({}), true)
-            .await?;
-        match rows.first().and_then(|row| row.first()) {
-            Some(FalkorValue::I64(value)) if *value >= 0 => Ok(*value as u64),
-            other => Err(StorageError::CorruptMetadata {
-                key: "committed_lsn",
-                detail: format!("expected one non-negative graph LSN, got {other:?}"),
-            }),
-        }
+        self.graph_committed_lsn().await
+    }
+    /// Reset and return the compound writes this process re-reserved and
+    /// resent after they lost graph commit ordering (D95).
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub fn take_ordering_retries_for_testing(&self) -> u64 {
+        self.ordering_retries.swap(0, Ordering::Relaxed)
     }
     /// Inject a Redis frontier failure before the next snapshot read.
     #[cfg(feature = "integration")]
