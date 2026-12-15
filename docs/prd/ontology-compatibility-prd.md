@@ -368,5 +368,7 @@ deliberately one commit: the fleet-visible value changes exactly once.
   palantir PRD's step 1a depends on Wave 0.
 - **`docs/master-plan.prd`** — this PRD lands as `OC-PRD`, Wave 0.
 - **`docs/prd/backup-restore-prd.md`** — D2's backup row relaxes a gate that
-  PRD specified. The all-or-nothing revalidation it requires is unchanged and
-  is the reason the relaxation is safe.
+  PRD specified. The revalidation it requires (every draft is checked
+  against the current rulebook before the WAL is touched; since plan row
+  D102, 2026-12-15, an entry the rulebook refuses is left out and named
+  rather than aborting the import) is the reason the relaxation is safe.

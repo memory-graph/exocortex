@@ -84,8 +84,8 @@ struct Args {
     #[arg(long)]
     export: Option<std::path::PathBuf>,
     /// BR-PRD: one-shot restore — import a backup file into this
-    /// data-dir's WAL (all-or-nothing; fingerprint-gated; idempotent),
-    /// then exit.
+    /// data-dir's WAL (gated before anything is written; an entry the
+    /// current rules refuse is left out and named; idempotent), then exit.
     #[arg(long)]
     import: Option<std::path::PathBuf>,
 }

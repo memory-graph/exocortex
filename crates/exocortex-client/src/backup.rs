@@ -4,8 +4,9 @@
 //! Export dumps every entry (all states, LSN order) into a versioned,
 //! fingerprint-stamped JSON document; two exports of the same WAL are
 //! identical modulo `created_at`, so backups diff and review cleanly.
-//! Import is all-or-nothing: the fingerprint gate and per-draft
-//! revalidation run BEFORE anything is written, entries append re-keyed
+//! Import gates before it writes: the fingerprint gate and per-draft
+//! revalidation run BEFORE anything is written (an entry the current
+//! rulebook refuses is left out and reported, D102), entries append re-keyed
 //! with their ids/batch ids/states preserved, and the operation is
 //! idempotent by construction (ids upsert; batch ids de-duplicate at
 //! the drain).
@@ -89,12 +90,11 @@ pub struct ImportReport {
     pub skipped: Vec<(usize, String)>,
 }
 
-/// Import a backup into `wal`. All-or-nothing: the format/version
-/// gates, the fingerprint gate (fail closed — restoring data typed
-/// against a different ontology is silent corruption, not a warning),
-/// and per-draft revalidation (the same `validate_draft` the offline
-/// write path runs, W2's one rulebook) all run before the first
-/// append; an entry the rulebook refuses is left out and reported
+/// Import a backup into `wal`. The gates run before the first append:
+/// the format/version gates, the fingerprint gate (fail closed —
+/// restoring data typed against a different ontology is silent
+/// corruption, not a warning), and per-draft revalidation (the same
+/// `validate_draft` the offline write path runs, W2's one rulebook); an entry the rulebook refuses is left out and reported
 /// (D102), never a reason to restore nothing. State rides verbatim:
 /// `Synced` never re-drains, `Failed` keeps its history.
 pub fn import(

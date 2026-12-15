@@ -47,7 +47,8 @@ valid empty backup.
 
 ### Import (`--import <file>`)
 
-All-or-nothing restore into the target data-dir's WAL:
+Restore into the target data-dir's WAL. The gates are all-or-nothing;
+revalidation is per entry:
 
 1. **Fingerprint gate (fail closed).** The backup's
    `ontology_fingerprint` must equal the binary's effective ontology.
@@ -103,7 +104,7 @@ All-or-nothing restore into the target data-dir's WAL:
    an entry the current rulebook refuses restores every other entry,
    names the refused one by position and reason, and exits zero
    (`backup_restore.rs`).
-5. **All states ride** — an entry marked `Synced` before export is
+6. **All states ride** — an entry marked `Synced` before export is
    `Synced` after import (`states_for_test`), and does not re-drain.
 
 ## Release

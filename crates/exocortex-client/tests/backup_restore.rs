@@ -526,5 +526,62 @@ fn an_import_leaves_out_the_entries_the_rulebook_refuses_and_restores_the_rest()
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("1 entry restored"), "{text}");
-    assert!(text.contains("left out"), "{text}");
+    let left_out = "left out, entry 0: entry 0 draft 0 fails current-ontology validation";
+    assert!(
+        text.contains(left_out),
+        "the CLI names the entry it left out, by position and reason: {text}"
+    );
+    assert_eq!(
+        text.matches("left out").count(),
+        1,
+        "exactly the one refused entry, not the accepted one: {text}"
+    );
+}
+
+/// R19 (D102's limit): a structurally broken entry still aborts the whole
+/// import, and leaves the target WAL untouched.
+#[test]
+fn a_structurally_broken_entry_still_aborts_the_import() {
+    let src = tempdir();
+    let file = src.join("memories.json");
+    {
+        let mut c = Client::spawn_serving(&src);
+        let mut msgs = init_msgs();
+        msgs.push(end_session_msg(83));
+        c.send_all(&msgs);
+        let _init = c.read_line();
+        assert!(c.read_line().get("result").is_some());
+    }
+    assert!(Client::run_oneshot(&src, "--export", &file)
+        .status
+        .success());
+    let mut doc: exocortex_client::backup::Backup =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(doc.entries.len(), 1, "the source holds one entry");
+    doc.entries[0].memory_ids.clear();
+    std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let dst = tempdir();
+    let ontology = exocortex_kernel::Ontology::from_packs(vec![
+        exocortex_pack_dev_v1::pack_def(),
+        exocortex_pack_mortgage_v1::pack_def(),
+        exocortex_pack_study_v1::pack_def(),
+    ])
+    .unwrap();
+    let error = exocortex_client::backup::import(
+        &exocortex_client::wal::Wal::open(&dst.join("wal")).unwrap(),
+        &ontology,
+        &file,
+    )
+    .expect_err("a draft without its id aborts the import");
+    assert!(
+        error.to_string().contains("length mismatch"),
+        "and says what is broken: {error:#}"
+    );
+    drop(ontology);
+    let wal = exocortex_client::wal::Wal::open(&dst.join("wal")).unwrap();
+    assert!(
+        wal.entries().unwrap().is_empty(),
+        "a structurally broken backup restores nothing"
+    );
 }
