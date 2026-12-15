@@ -196,6 +196,17 @@ redis.call('RPUSH', queue, payload)
 return {memories, edges, 2}
 "#;
 
+/// D103: how long a drain waits for a ready fire. With no deferred retry,
+/// the requested wait; with one due at `earliest`, until just past its due
+/// time, and never longer than the requested wait. Due times are whole
+/// seconds, so a retry already due gets the shortest wait there is.
+fn wait_bounded_by(requested: Duration, earliest: Option<f64>, now: f64) -> Duration {
+    match earliest {
+        None => requested,
+        Some(due) => Duration::from_secs_f64((due - now + 0.05).max(0.1)).min(requested),
+    }
+}
+
 const PROMOTE_DEFERRED_LUA: &str = r#"
 local queue = KEYS[1]
 local deferred = KEYS[2]
@@ -751,12 +762,13 @@ impl RedisFireQueue {
             .arg(DREAMS_QUEUE_MAX)
             .invoke_async(&mut self.conn)
             .await?;
+        let wait = self.wait_bounded_by_due(timeout, now).await?;
         let payload: String = match redis::cmd("BLMOVE")
             .arg(self.queue_key.as_str())
             .arg(self.processing_key.as_str())
             .arg("LEFT")
             .arg("RIGHT")
-            .arg(timeout.as_secs_f64())
+            .arg(wait.as_secs_f64())
             .query_async::<Option<String>>(&mut self.conn)
             .await
         {
@@ -794,6 +806,30 @@ impl RedisFireQueue {
             return Ok(DrainResult::Deferred);
         }
         Ok(DrainResult::Ready(msg))
+    }
+
+    /// D103: the wait for a ready fire, bounded by the earliest deferred
+    /// retry's due time. A failed cycle's retry comes due inside the
+    /// drainer's wait, and an idle blocking read would deliver it on the
+    /// poll after the wait; the promotion script runs at the start of each
+    /// poll, so a wait that ends just past the due time delivers it then.
+    async fn wait_bounded_by_due(
+        &mut self,
+        requested: Duration,
+        now: u64,
+    ) -> anyhow::Result<Duration> {
+        let earliest: Vec<(String, f64)> = redis::cmd("ZRANGE")
+            .arg(self.deferred_key.as_str())
+            .arg(0)
+            .arg(0)
+            .arg("WITHSCORES")
+            .query_async(&mut self.conn)
+            .await?;
+        Ok(wait_bounded_by(
+            requested,
+            earliest.first().map(|(_, score)| *score),
+            now as f64,
+        ))
     }
 
     /// Work that can be reordered behind the current in-flight item.
@@ -843,6 +879,27 @@ fn processed_event_key(region: &RegionKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D103: the wait ends just past the earliest due time, is capped by
+    /// the requested wait, and is the requested wait when nothing is
+    /// deferred.
+    #[test]
+    fn the_wait_is_bounded_by_the_earliest_due_time() {
+        let requested = Duration::from_secs(5);
+        assert_eq!(wait_bounded_by(requested, None, 100.0), requested);
+        let just_past = Duration::from_secs_f64(2.05);
+        assert_eq!(wait_bounded_by(requested, Some(102.0), 100.0), just_past);
+        assert_eq!(
+            wait_bounded_by(Duration::from_secs(1), Some(102.0), 100.0),
+            Duration::from_secs(1),
+            "never longer than the requested wait"
+        );
+        assert_eq!(
+            wait_bounded_by(requested, Some(99.0), 100.0),
+            Duration::from_secs_f64(0.1),
+            "a retry already due gets the shortest wait"
+        );
+    }
 
     #[test]
     fn quiet_hours_windows() {

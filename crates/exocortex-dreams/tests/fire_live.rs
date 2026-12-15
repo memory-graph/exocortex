@@ -1576,3 +1576,76 @@ async fn a_failed_ack_refuses_a_non_numeric_attempt_counter_before_writing() {
         .await
         .unwrap();
 }
+
+/// D103: a failed cycle's retry comes due inside the drainer's wait and is
+/// delivered at its due time, not on the poll after a full wait.
+#[tokio::test]
+async fn a_deferred_retry_is_delivered_when_it_is_due_not_after_the_poll() {
+    let Some((client, mut queue, key)) = isolated_queue("due-org").await else {
+        return;
+    };
+    let region = RegionKey {
+        org: "due-org".into(),
+        project: "due-project".into(),
+        memory_type: 3,
+    };
+    reset_region_counters(&client, &region).await;
+    let trigger = DreamsTrigger {
+        memory_threshold: 1,
+        edge_threshold: u32::MAX,
+        age_floor_days: u32::MAX,
+        min_interval_hours: 0,
+    };
+    assert!(matches!(
+        queue
+            .record_write(&region, 1, 0, trigger, "writer")
+            .await
+            .unwrap(),
+        RecordWriteOutcome::Queued(_)
+    ));
+    let notification = match queue.drain(Duration::from_secs(1)).await.unwrap() {
+        DrainResult::Ready(notification) => notification,
+        other => panic!("expected the first notification, got {other:?}"),
+    };
+    let id = notification.fire_id.clone().expect("a pending identity");
+    assert!(matches!(
+        queue
+            .acknowledge(&notification, false, trigger, "owner")
+            .await
+            .unwrap(),
+        AcknowledgeOutcome::Requeued(_)
+    ));
+    let mut inspect = client
+        .get_connection_manager()
+        .await
+        .expect("second Redis connection");
+    let (_, due) = deferred_retry(&mut inspect, &key).await;
+    let now = chrono::Utc::now().timestamp();
+    let left = due - now;
+    assert!(
+        (1..=2).contains(&left),
+        "the first failure defers the retry by one to two seconds; it is {left}s out"
+    );
+
+    // The wait is bounded by the due time: the poll ends just past it.
+    let started = std::time::Instant::now();
+    let first = queue.drain(Duration::from_secs(5)).await.unwrap();
+    let waited = started.elapsed();
+    assert!(
+        matches!(first, DrainResult::TimedOut),
+        "nothing is ready before the due time: {first:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(4),
+        "the wait ended at the due time, not after the full five seconds: {waited:?}"
+    );
+    let second = queue.drain(Duration::from_secs(5)).await.unwrap();
+    match second {
+        DrainResult::Ready(retry) => assert_eq!(
+            retry.fire_id,
+            Some(id),
+            "the retry is delivered by the next poll"
+        ),
+        other => panic!("expected the retry at its due time, got {other:?}"),
+    }
+}
