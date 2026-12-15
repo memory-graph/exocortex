@@ -57,5 +57,23 @@ fn no_cypher_outside_the_catalogue_module() {
         if !t.required_params.is_empty() {
             assert!(t.cypher.contains('$'), "{}: no parameters used", t.id);
         }
+        // R19: every `$name` the text binds is listed in `required_params`.
+        // The adapter renames and binds exactly the listed names, so an
+        // unlisted one would reach the store unbound and fail the query at
+        // run time while this gate, `validate` and `run_template` all
+        // stayed green.
+        let mut rest = t.cypher;
+        while let Some(at) = rest.find('$') {
+            rest = &rest[at + 1..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            assert!(
+                t.required_params.contains(&name.as_str()),
+                "{}: `${name}` is bound by the text but not listed in required_params",
+                t.id
+            );
+        }
     }
 }

@@ -7,6 +7,8 @@
 // invalidation is published to the org channel (§9.1).
 
 use std::collections::HashMap;
+#[cfg(feature = "integration")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 #[cfg(feature = "integration")]
 use std::sync::atomic::Ordering;
@@ -104,6 +106,11 @@ pub struct FalkorStorage {
     restore_piece_release: tokio::sync::Notify,
     #[cfg(feature = "integration")]
     ordering_retries: AtomicU64,
+    /// R19: when set, the next keyed marker release answers "not this
+    /// claim's" without touching the store, so a test can drive D100's
+    /// branch for a marker another worker applied.
+    #[cfg(feature = "integration")]
+    refuse_next_keyed_marker_release: AtomicBool,
     /// The last LSN this process reserved (integration tests only): the
     /// value a compound write's ordering guard checks.
     #[cfg(feature = "integration")]
@@ -919,6 +926,8 @@ impl FalkorStorage {
             restore_piece_release: tokio::sync::Notify::new(),
             #[cfg(feature = "integration")]
             ordering_retries: AtomicU64::new(0),
+            #[cfg(feature = "integration")]
+            refuse_next_keyed_marker_release: AtomicBool::new(false),
             #[cfg(feature = "integration")]
             last_reserved_lsn: AtomicU64::new(0),
             #[cfg(feature = "integration")]
@@ -2677,7 +2686,15 @@ impl FalkorStorage {
                         if !keyed_marker_released {
                             return Ok(None);
                         }
-                        self.note_ordering_retry("upsert_batch", lsn, attempt);
+                        self.note_ordering_retry(
+                            if import_key.is_some() {
+                                "keyed batch"
+                            } else {
+                                "upsert_batch"
+                            },
+                            lsn,
+                            attempt,
+                        );
                         continue;
                     }
                     if import_key.is_some() {
@@ -2705,6 +2722,13 @@ impl FalkorStorage {
         operation_key: &str,
         claim_token: &str,
     ) -> Result<bool, StorageError> {
+        #[cfg(feature = "integration")]
+        if self
+            .refuse_next_keyed_marker_release
+            .swap(false, Ordering::Relaxed)
+        {
+            return Ok(false);
+        }
         let released = self
             .run_template(
                 "governed_import_release_uncommitted",
@@ -5685,6 +5709,13 @@ impl FalkorStorage {
     #[doc(hidden)]
     pub fn take_ordering_retries_for_testing(&self) -> u64 {
         self.ordering_retries.swap(0, Ordering::Relaxed)
+    }
+    /// R19: make the next keyed marker release answer "not this claim's".
+    #[cfg(feature = "integration")]
+    #[doc(hidden)]
+    pub fn refuse_next_keyed_marker_release_for_testing(&self) {
+        self.refuse_next_keyed_marker_release
+            .store(true, Ordering::Relaxed);
     }
     /// Reset and return every attempt the retrying compound writes made,
     /// whatever each attempt's verdict (R18-5).

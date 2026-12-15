@@ -1472,11 +1472,7 @@ async fn a_journaled_batch_refused_by_the_journal_guard_writes_nothing() {
     // batch was sent exactly once.
     assert!(
         matches!(&error, StorageError::Backend(detail) if detail == JOURNAL_GUARD_REJECTED),
-        "the journal guard is named, got {error:?}"
-    );
-    assert!(
-        !matches!(&error, StorageError::FencedWriteRejected { .. }),
-        "a current lease is not reported stale"
+        "the journal guard is named and a current lease is not reported stale, got {error:?}"
     );
     assert_eq!(
         s.take_ordering_retries_for_testing(),
@@ -1614,6 +1610,75 @@ async fn a_journaled_batch_refused_by_its_endpoint_guard_keeps_the_endpoint_text
     s.renew_lease(&lease)
         .await
         .expect("the lease was never stale");
+    s.release_lease(lease).await.unwrap();
+}
+
+/// R19: the twin names the journal only when the journal is another
+/// cycle's. Under the batch's own Active journal a journaled batch with a
+/// missing endpoint keeps the endpoint text, and lands nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journaled_batch_refused_by_its_endpoint_guard_keeps_the_endpoint_text_under_its_own_journal(
+) {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_journaled_batch_refused_by_its_endpoint_guard_keeps_the_endpoint_text_under_its_own_journal: FALKOR_URL not set"
+        );
+        return;
+    }
+    let (s, lease) = ordering_graph("journal_twin_own_journal").await;
+    // The batch's own cycle journals one row and stays Active under the
+    // lease: a journal exists under the lease, and it is this cycle's.
+    let journaled = mem(75);
+    let prepared = FencedRestore {
+        created_memories: vec![journaled.clone()],
+        ..FencedRestore::default()
+    };
+    s.upsert_batch_fenced_journaled(&[journaled.clone()], &[], &prepared, "cycle-b", &lease)
+        .await
+        .unwrap();
+    let fragments_before = journal_fragment_count(&s, &lease.key).await;
+    let staged = mem(76);
+    let missing = MemoryId::new_v7();
+    s.take_ordering_retries_for_testing();
+    s.take_write_attempts_for_testing();
+    let refused = FencedRestore {
+        created_memories: vec![staged.clone()],
+        ..FencedRestore::default()
+    };
+    let error = s
+        .upsert_batch_fenced_journaled(
+            &[staged.clone()],
+            &[rel(staged.id, missing)],
+            &refused,
+            "cycle-b",
+            &lease,
+        )
+        .await
+        .expect_err("a relationship to a missing endpoint refuses the journaled batch");
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if detail == BATCH_ROW_GUARD_REJECTED),
+        "the endpoint guard is named under the batch's own journal, not the journal, got {error:?}"
+    );
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "a row guard's refusal is never retried"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        1,
+        "the refused batch was sent exactly once"
+    );
+    assert!(
+        s.get_memory(&staged.id).await.unwrap().is_none(),
+        "nothing from the refused batch landed"
+    );
+    assert_eq!(assertion_count(&s, &staged.id).await, 0);
+    assert_eq!(
+        journal_fragment_count(&s, &lease.key).await,
+        fragments_before,
+        "the refused batch added no fragment"
+    );
     s.release_lease(lease).await.unwrap();
 }
 
@@ -2010,6 +2075,79 @@ async fn a_keyed_batch_that_lost_commit_ordering_commits_on_its_retry() {
         .await,
         0,
         "the publication completed and released its payload"
+    );
+}
+
+/// R19 (D100's second half): when the marker a lost keyed attempt wrote is
+/// not this claim's to give back, the retry does not run and the caller
+/// reads the refusal it always read, never a commit: nothing landed, and
+/// the next delivery commits once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_batch_whose_marker_is_not_its_own_to_give_back_is_answered_uncommitted() {
+    if falkor_url().is_none() {
+        eprintln!(
+            "skipping a_keyed_batch_whose_marker_is_not_its_own_to_give_back_is_answered_uncommitted: FALKOR_URL not set"
+        );
+        return;
+    }
+    let s = Arc::new(falkor("keyed_marker_not_ours").await);
+    let from = mem(66);
+    let to = mem(67);
+    s.upsert_batch(&[from.clone(), to.clone()], &[])
+        .await
+        .unwrap();
+    let edge = rel(from.id, to.id);
+    let ids = [edge.id];
+    let key = write_back_key("r19-marker-not-ours", &ids);
+
+    s.pause_next_lsn_for_testing();
+    let writer = {
+        let (s, edge, key) = (s.clone(), edge.clone(), key.clone());
+        tokio::spawn(async move { s.upsert_batch_once(&key, &[], &[edge]).await })
+    };
+    wait_for_paused_reservation(&s).await;
+    // The release on the retry path answers "not this claim's", as it would
+    // for a marker another worker applied meanwhile.
+    s.refuse_next_keyed_marker_release_for_testing();
+    let _rival = s
+        .upsert_batch(&[mem(68)], &[])
+        .await
+        .expect("a concurrent write takes the ordering");
+    s.release_paused_lsn_for_testing();
+
+    let error = writer
+        .await
+        .expect("the paused write joins")
+        .expect_err("a keyed batch whose marker it cannot give back is not retried");
+    let refused = format!("idempotent batch {key} was refused by a store guard; nothing committed");
+    assert!(
+        matches!(&error, StorageError::Backend(detail) if *detail == refused),
+        "the caller reads the refusal, never a commit: {error:?}"
+    );
+    assert!(
+        s.get_relationships(&ids).await.unwrap().is_empty(),
+        "nothing from the refused delivery landed"
+    );
+    assert_eq!(relationship_assertion_counts(&s, &ids).await, [0]);
+    assert_eq!(
+        s.take_ordering_retries_for_testing(),
+        0,
+        "no retry ran: the marker was not this claim's to give back"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        3,
+        "the seed batch, the refused attempt and the rival's own batch, and no retry"
+    );
+    // The marker went back with the refusal: the next delivery commits once.
+    assert!(
+        s.upsert_batch_once(&key, &[], &[edge]).await.unwrap(),
+        "the next delivery commits"
+    );
+    assert_eq!(
+        relationship_assertion_counts(&s, &ids).await,
+        [1],
+        "one assertion row from one commit"
     );
 }
 
