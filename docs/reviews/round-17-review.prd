@@ -1,0 +1,301 @@
+# Round 17 — review of the commits behind 0.5.9 and the three rows after it (2026-12-14)
+
+**Scope.** `a571d6d..1b703b7` on `main`: D69's ask (3), the WAL degrade
+(`9dc608f`); D94, the every-project wildcard (`918713f`); the REL13
+closure (`454fe87`, plan only); D12, the durable cursor (`1b703b7`).
+
+**Why this round.** The plan's directive is a review at a wave boundary.
+After REL13 shipped, the three rows it queued (R12-44's server half,
+D61's from-side, D12's residue) were read and closed, which left no
+locally satisfiable row; this round reviews what landed since round 16.
+
+**Method.** Four read-only lens agents (correctness with performance and
+architecture folded in, security, tests, product and acceptance) over one
+`diff.patch` with a `ticket.md` transcribed from the plan rows,
+`disclosures.md` (what the rows and commits limit or defer) and
+`validation.md` (what had already been run). Every finding was read
+against the tree before it was accepted; each fix got a test that fails
+without it, checked by a mutation pass.
+
+**Verdict.** 7 Blocking and 15 Advisory findings, all fixed in the
+closing commit. Three new rows opened (D95, D96, D97), none of them a
+regression of this range. The compatibility fingerprint did not move.
+
+## Blocking findings
+
+**R17-1 — the buffered ack never read the WAL row's state** (correctness,
+security). `degrade_to_wal` built the ack from whatever LSN the idempotent
+append returned, and that append answers with any row carrying the batch
+id, whatever its state. A retry of a wrapup whose earlier copy the
+background resubmit had already committed was told it was saved and not
+readable yet; a retry of one the server had rejected for good was told it
+was saved and in flight while nothing would ever retry it. Fix: after the
+append the row is read; a committed copy answers `sync_pending: false`
+with the earlier commit's backend LSN, a rejected one is an error that
+says so and keeps the retry guidance. Fail-without-it:
+`a_buffered_copy_the_server_settled_is_not_announced_as_pending`.
+
+**R17-2 — attached sessions buffered into a WAL nothing ever drains**
+(correctness). The WAL was wired to the tool whenever a live backend was,
+and an attached session has one (`EXOCORTEX_ATTACHED=1` publishes the data
+home too). Its WAL sits in a per-session `mktemp` directory that no later
+process reopens, so a wrapup buffered there was lost behind a
+success-shaped ack; before D69 the same call returned the retry-safe
+error. Fix: only a live session that is not attached buffers
+(`session_buffers_deadlined_wrapups`); an attached session keeps the
+error. Fail-without-it: `only_a_live_session_that_is_not_attached_buffers`.
+
+**R17-3 — a boot drain still looping could commit a lesser copy of a wrapup
+buffered later** (correctness; asked as unverified by two other lenses,
+confirmed in the code). `drain_all` loops while any row is pending, so a
+process that booted with an older stuck row would, on its next 30-second
+pass, resubmit a wrapup buffered after boot through `rebuild_batch`, which
+drops `to_memory_id` edges and the producer's project; whichever reached
+the server's claim first committed. Fix: the boot drain is bounded to the
+rows that were pending at boot (`drain_all` takes that bound;
+`drain_once_bounded` is the pass). Fail-without-it:
+`the_boot_drain_leaves_rows_written_after_boot_to_their_writer`.
+
+**R17-4 — the resubmit stopped at the first answer, whatever the triage
+said** (correctness). A retry-class answer (`RateLimited` under the load
+that caused the deadline) left the row Pending with an INFO line saying
+it was resubmitted, four attempts unused; and a registration that failed
+was only warned about before the submit anyway, which the server refuses
+for good (`UnknownSource`), settling the row Failed for a condition that
+passes. Fix: a failed registration costs the attempt and nothing is
+submitted (as the boot drain does); a retry-class answer costs the
+attempt; the resubmit ends only on Synced or Failed. The attach record is
+re-read before the first attempt too, since the owner may have been
+replaced while the deadline ran. Fail-without-it:
+`a_retry_class_answer_costs_an_attempt_and_the_resubmit_goes_on`,
+`a_failed_registration_costs_an_attempt_without_submitting`.
+
+**R17-5 — the every-project wildcard was still ignored where it costs on
+the standalone stack** (product; correctness flagged the over-claim).
+D94 said one check served every path. Two older compares were exact: the
+Cypher read prefilters (`m.project_id IN $project_ids` in
+`get_visible_memories_by_ids`, `traverse_one_hop_out` and `_in`,
+`find_by_entity`) select nothing for a wildcard caller, so a project row
+the wildcard principal could write, and read from the cache, was dropped
+by a store read (`retract`, `find_related`'s endpoints); and
+`create_discovery_proposal` answered `ProposalMismatch` to a wildcard
+caller. Fix: the four templates take an `every_project` flag and the
+adapter passes it; the proposal scope runs `project_granted` in both
+stores. Fail-without-it: `a_wildcard_scope_reads_project_rows_through_the_store`
+(live Falkor leg) and
+`a_wildcard_caller_may_propose_a_discovery_in_a_concrete_region`.
+
+**R17-6 — the end-to-end test's "exactly one copy" held by construction**
+(tests, product, correctness). The proxy wedged the first submit and
+never forwarded it, so no late commit existed and `copies == 1` was true
+with the server's claim removed; the test's doc claimed the opposite.
+Fix: the proxy commits the wedged submit late, behind the client's back,
+and the test waits for it before counting. That resubmit carries the wire
+batch, so its row ids are the wedged submit's own and one copy was never
+in doubt there; the copy only the claim stands against is a row rebuilt
+under other row ids, which is the second shape:
+`a_late_commit_and_the_boot_drain_leave_one_copy` (the wedged submit
+commits late, the session goes away, the next boot's drain rebuilds the
+row, and the server answers it as the duplicate; mutation M13, both
+dedupe layers gone, turns it red).
+
+**R17-7 — a flaky test from D94** (CI run 49417908422 on the D12 branch).
+`authenticated_principal_is_required_and_authoritatively_scopes_writes`
+gave two rows one title and then looked one up by title, so it asserted
+against whichever the stream met first. Fix: one pass that takes both
+rows, each asserted; the wildcard's row for its project and its author.
+
+## Advisory findings
+
+**R17-8 — the cursor's directory flush was a silent no-op for a bare file
+name** (correctness, security). `Path::new("x.cursor").parent()` is the
+empty path, which opens nothing; a bare name is all three adapter
+binaries' default. Fix: `cursor_directory` resolves it to the working
+directory. Fail-without-it:
+`a_bare_cursor_name_belongs_to_the_working_directory`.
+
+**R17-9 — the resubmit's live path never ran in a test** (tests). Both
+tests built `live: None` with a WAL, a shape production never does, so
+the re-resolve, `acquire`, the backoff and the retry arms were
+unexercised. Fix: `the_background_resubmit_follows_a_replaced_owner`
+runs the live path against two proxies: the owner that went away wedges,
+the attach record is rewritten to the successor, and the resubmit follows
+it. The backoff became a `PhaseTimeouts` field so a test need not wait.
+
+**R17-10 — the agent-facing note had no check** (tests). Fix: the note's
+two promises, `assigned_lsn == 0`, and the serialized ack's shape are
+asserted.
+
+**R17-11 — "only a submit deadline buffers" had no test** (tests). Fix:
+`a_transport_failure_is_not_buffered`.
+
+**R17-12 — the acceptance row cited an evidence test that cannot see the
+live ack** (security, product). ai1 named only the consumer-contract
+test, which spawns the binary without a backend and so sees the offline
+ack alone. Fix: the row names the two tests that produce the live
+buffered ack and a gate command that runs them; S8 says "a standalone
+session", which is the real condition.
+
+**R17-13 — nothing guarded the three adapter mains' use of the durable
+write** (tests). Fix: the `adapter-contract` gate carries a
+`cursor-durable` row per binary and for the SDK.
+
+**R17-14 — the kernel's narrowing arm had no test** (tests). The D61
+reading rested on `(None, Some(_)) => false`, which no test reached. Fix:
+`a_constrained_runtime_never_covers_a_side_the_graph_pinned_open`.
+
+**R17-15 — the offline refusal codes were unpinned** (tests). Fix: unit
+tests on `wal_row_parts` for every code, the offender named, and the
+row's org, user, project and session stamp.
+
+**R17-16 — the new tests left their WAL directories in the temp dir**
+(tests). Fix: each removes its directory.
+
+**R17-17 — a test named for a stale file that creates a directory**
+(tests). Fix: `a_stale_temp_path_does_not_block_the_cursor_save`.
+
+**R17-18 — two stale doc comments** (tests, product). The refactor left a
+test's description on the helper above it, and the SSE test's doc ended
+in pre-fix history. Fix: both cut.
+
+**R17-19 — the D61 row contradicted itself** (product). Its plan cell
+still said the pin was authorized while its status said the authorization
+was consumed, and "the from-side is open" read as pending work. Fix: the
+cell says the authorization was consumed by the wildcard and nothing is
+pending.
+
+**R17-20 — R2 was closed with three of its seven clauses unaccounted**
+(product). Fix: M10 is obsolete (the regen is `cargo xtask gen-schemas
+--write`, and a lib canary fails a run that would skip the testing-gated
+suites), M14 closed with B8, M13 deferred as D97.
+
+**R17-21 — REL13's row over-claimed** (product). "Not one effect-delivery
+retry, reseed retry or hydration failure" was true of the three counters
+the check prints, and silent about two classes it does not count: five
+fallback reseeds of the cache bridge, and fifteen refusals of the
+region's Dreams cycle as a stale lease before one completed (0.5.8: seven
+and eleven). Fix: the row and the header say both, and the churn is open
+as D95.
+
+**R17-22 — found while fixing R17-15, not from this range** : a
+project-visible row with no project (or a team-visible row with no team)
+is accepted by the validator and by ingest on a personal-scope node, and
+is readable by nobody, because the read path requires the scope. Opened
+as D96 with the fix shape.
+
+Performance notes taken, none blocking: `args` is cloned on every
+WAL-wired call (bounded by the batch limits); the idempotent append and
+the budget check each walk the WAL tree on the single-thread runtime (the
+WAL is never pruned, so this grows with history; recorded on D69's row);
+the WAL row's own content batch id is computed and discarded on the
+degrade path. Architecture notes: the three `save_cursor_atomic`
+wrappers are pure forwarders now; `BufferedSubmit` is a third
+register-and-submit assembly beside `handle` and `drain_once` (it uses
+the register timeout for the registration now; a shared assembly is a
+cleanup for a later row).
+
+## Mutation pass
+
+Each mutation was applied to the closing tree, the crate recompiled, the
+named test run, and the mutation reverted.
+
+| # | Mutation | Test that must go red | Result |
+|---|---|---|---|
+| M1 | the row's state is not read before the ack | `a_buffered_copy_the_server_settled_is_not_announced_as_pending` | red |
+| M2 | an attached session buffers too | `only_a_live_session_that_is_not_attached_buffers` | red |
+| M3 | the boot drain is not bounded | `the_boot_drain_leaves_rows_written_after_boot_to_their_writer` | red |
+| M4 | a failed registration submits anyway | `a_failed_registration_costs_an_attempt_without_submitting` | red |
+| M5 | a retry-class answer ends the resubmit | `a_retry_class_answer_costs_an_attempt_and_the_resubmit_goes_on` | red |
+| M6 | the attach record is not re-read before an attempt | `the_background_resubmit_follows_a_replaced_owner` | red |
+| M7 | any submit error buffers | `a_transport_failure_is_not_buffered` | red |
+| M8 | the Cypher prefilter ignores the wildcard again | `a_wildcard_scope_reads_project_rows_through_the_store` (live) | red |
+| M9 | the proposal scope compares ids exactly again | `a_wildcard_caller_may_propose_a_discovery_in_a_concrete_region` | red |
+| M10 | a constrained runtime covers an open side | `a_constrained_runtime_never_covers_a_side_the_graph_pinned_open` | red |
+| M11 | a bare cursor name has no directory | `a_bare_cursor_name_belongs_to_the_working_directory` | red |
+| M13 | both dedupe layers gone (the store's claim and the service's replay cache) | `a_late_commit_and_the_boot_drain_leave_one_copy` | red |
+| M14 | an adapter main writes its cursor its own way | `cargo xtask adapter-contract` | red |
+
+R17-7's fix has no mutation of its own: with the write check put back to
+an exact compare the test is red (D94's earlier mutation), and with one
+title for both rows it fails as CI saw. M5 stayed green on its first run
+because the scripted "retry" was a transport error, which the resubmit
+had always retried; the answer is a real `RateLimited` ack now, and the
+mutation is red. M13 was run three ways: the store's claim alone gone
+and the service's replay cache alone gone both stay green (either layer
+keeps one copy), both gone is red.
+
+## Unverified questions — dispositions
+
+- *Is the storage claim atomic when two commits of one batch id race on
+  Falkor?* Not traced this round. The in-memory double's claim is what
+  R17-6's test exercises; the Falkor path runs claim and commit in one
+  atomic script (`run_atomic_parts`), which the live fencing suites
+  cover for leases, not for this race. Recorded as a question on D69's
+  row.
+- *Can two saves inside one clock tick share a temp name?* `rand_state`
+  is pid plus nanos; the three adapter mains save from one sequential
+  loop, so no. A consumer saving from concurrent tasks on one path is
+  not a supported shape.
+- *Does any agent text teach polling `snapshot_version.local_lsn` after a
+  `sync_pending` ack?* The buffered ack's `local_lsns` is never applied
+  to the cache, so such a poll could not succeed in backend mode. The
+  note tells the agent to retry with the same drafts instead; the audit
+  document's sentence is on D69's row to reconcile.
+- *Can the standalone node answer `UnknownSource` while an earlier
+  registration is still being persisted?* Not decidable by reading; the
+  resubmit no longer depends on the answer (R17-4).
+- *Can the check's `seen[0]` panic under load if the wedged request
+  arrives after the deadline?* The stub records the id before it wedges,
+  and the request is sent before the client's clock starts; a 300 ms
+  submit budget on a loaded host is tight but the id is recorded on
+  arrival, which the client has already waited for.
+- *The 10-second polls under load.* Not load-scaled. The container ran
+  the suites twice on a host at load 17 to 25 without a miss; the
+  replaced-owner test waits up to 15 seconds.
+
+## Lens roster and cost
+
+Four read-only lens agents (correctness at complex tier, security,
+tests at complex tier, product at complex tier), 86 to 97 tool calls
+each, about 13 minutes wall-clock in parallel; every finding verified by
+reading before a fix was written.
+
+## Validation of the closing tree
+
+Linux arm64 container, on the closing tree: `cargo fmt --check`; workspace
+clippy with every test feature on (`-D warnings`); the workspace suite
+with the matrix features (all green); doctests; xtask's own unit tests;
+the gates kernel-purity, fingerprint (`46282e1b…6554`, unmoved),
+compatibility-policy, seam-inventory, adapter-contract (with the new
+`cursor-durable` rows), gen-schemas, gen-playbook, no-llm, proto-sync,
+signing-hygiene, metrics-hygiene, dead-enforcement, auth-coverage,
+artifact-equivalence, acceptance-coverage, ontology-surfaces and
+write-path-parity; `wire-standalone`; the server's lib tests; the
+release-script fixture; and `storage-conformance` with both live legs on
+the scratch store (171 passed, live Falkor PASS, live Redis fire PASS).
+
+Three runs were needed, and the reasons are on record: two validations
+had overlapped on one tree and their results were mixed; one
+timing-bound live test missed its bound at host load 17 to 25 (277 ms);
+and the scratch store, up five hours, dropped connections while tests
+seeded bulk rows until it was restarted. The one-copy test of the late
+commit needed a second shape before it was load-bearing: the first
+proxy never forwarded the wedged submit, and the rebuilt row of the
+boot drain is answered as a duplicate only through the server's claim
+(`M13`: either dedupe layer alone keeps one copy, both gone turns the
+test red).
+
+## What the round leaves open
+
+- **D95** — a Dreams cycle on a region under a write burst is refused as
+  a stale lease many times before one completes (the REL13 check's log).
+- **D96** — a project row with no project is accepted and readable by
+  nobody.
+- **D97** — `/health/cluster`'s `leader_node_id` is the cluster lease's
+  holder, not a region's Dreams owner (round 3's M13, deferred).
+- The flush of the cursor file has no test (a power loss is not
+  reproducible here); the `adapter-contract` gate pins that the flush is
+  still called.
+- `deployment-acceptance` and `mock-provider-audit` were not run in the
+  Linux arm64 container: the first prints `installer test unsupported on
+  Linux-aarch64`, the second is on-demand. CI's gate shard runs them.
