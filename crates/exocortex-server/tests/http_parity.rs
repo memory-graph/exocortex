@@ -1059,3 +1059,100 @@ async fn pack_verbs_answer_identically_over_http_and_the_registry() {
         }
     }
 }
+
+/// R18-2 (R-T11b) over HTTP: promoting a Private row that carries no
+/// project to `project` would leave it readable by nobody. The wire
+/// refuses it with the missing scope named and the row keeps its label;
+/// a row that carries its project promotes.
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_visibility_refuses_an_unscoped_label_over_http() {
+    use exocortex_storage::Storage as _;
+
+    let onto = ontology();
+    let storage = Arc::new(InMemoryStorage::new(onto.clone()));
+    let (cache, _rx) = LocalCache::new(16 * 1024 * 1024);
+    let mut unscoped = mem("private row without a project", 0x51);
+    unscoped.visibility = Visibility::Private;
+    unscoped.context.user_id = Some("alice".into());
+    let mut scoped = mem("private row with a project", 0x52);
+    scoped.visibility = Visibility::Private;
+    scoped.context.user_id = Some("alice".into());
+    scoped.context.project_id = Some("project-a".into());
+    storage.upsert_memory(&unscoped).await.unwrap();
+    storage.upsert_memory(&scoped).await.unwrap();
+    let ctx = Arc::new(OpContext {
+        visibility_ctx: ops_vc("org", "alice", Visibility::Org),
+        audit_admin: false,
+        storage: storage.clone() as Arc<dyn exocortex_storage::Storage>,
+        cache: Arc::new(cache),
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(5),
+        ontology: Some(onto),
+        ingest_preflight: None,
+        embedding_reindex: None,
+    });
+    let principals = Arc::new(
+        exocortex_server::principal::PrincipalRegistry::single_with_audit_admin(
+            "test-only-promote-bearer-token-0000000".into(),
+            ctx.visibility_ctx.clone(),
+            true,
+        )
+        .unwrap(),
+    );
+    let bind = HttpBind::with_principals(ctx, principals);
+    let app = bind.router(None);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (status, body, raw) = http(
+        addr,
+        "POST",
+        "/v1/promote_visibility",
+        Some("test-only-promote-bearer-token-0000000"),
+        Some(&serde_json::json!({ "memory_id": hex(&unscoped.id), "to": "project" })),
+    )
+    .await;
+    assert_eq!(status, 400, "{raw}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("project_id")),
+        "the missing scope is named, got {body}"
+    );
+    assert_eq!(
+        storage
+            .get_memory(&unscoped.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .visibility,
+        Visibility::Private,
+        "the refused row keeps its label"
+    );
+    assert!(
+        storage.audit_range("org", 0, 10).await.unwrap().is_empty(),
+        "a refused promotion writes no audit row"
+    );
+
+    let (status, body, raw) = http(
+        addr,
+        "POST",
+        "/v1/promote_visibility",
+        Some("test-only-promote-bearer-token-0000000"),
+        Some(&serde_json::json!({ "memory_id": hex(&scoped.id), "to": "project" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    assert_eq!(body["visibility"], "project");
+    assert_eq!(
+        storage
+            .get_memory(&scoped.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .visibility,
+        Visibility::Project
+    );
+}

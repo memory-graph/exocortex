@@ -403,6 +403,24 @@ impl Operation for PromoteVisibilityOp {
         if to < m.visibility {
             return Err(OpError::BadInput("promotion only widens".into()));
         }
+        // R-T11b: a row's label is backed by its scope. The read paths
+        // require a Project row's project and a Team row's team (§17.2),
+        // so promoting a row that carries neither to that label would
+        // leave it readable by nobody. This op commits without the draft
+        // validator, so it holds the rule itself; an empty scope is no
+        // scope, and the kernel's wording names it.
+        let missing_scope = match to {
+            Visibility::Project if m.context.project_id.as_ref().is_none_or(|p| p.is_empty()) => {
+                Some(to)
+            }
+            Visibility::Team if m.context.team_id.as_ref().is_none_or(|t| t.is_empty()) => Some(to),
+            _ => None,
+        };
+        if let Some(visibility) = missing_scope {
+            return Err(OpError::BadInput(
+                exocortex_kernel::KernelError::MissingScope { visibility }.to_string(),
+            ));
+        }
         m.visibility = to;
         // R-A1: storage commits the mutation and audit record together.
         let record = crate::audit::AuditRecord {

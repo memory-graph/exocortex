@@ -769,6 +769,97 @@ async fn promote_visibility_denies_target_above_caller_ceiling() {
     assert!(storage.audit_range("org", 0, 10).await.unwrap().is_empty());
 }
 
+/// R18-2 (R-T11b): a row's label is backed by its scope. promote_visibility
+/// commits without the draft validator, so promoting a Private row that
+/// carries no project to `project` — or no team to `team` — used to land a
+/// row readable by nobody. The registry op now refuses it, naming the
+/// missing scope, and the row keeps its label; a row that carries the
+/// scope promotes. An empty scope is no scope.
+#[tokio::test]
+async fn promote_visibility_refuses_a_label_the_row_has_no_scope_for() {
+    use exocortex_storage::Storage;
+    let onto = ontology();
+    let (cache, _rx) = LocalCache::new(16 * 1024 * 1024);
+    let storage = InMemoryStorage::new(onto);
+    let mut unscoped = mem("private row without a project");
+    unscoped.visibility = Visibility::Private;
+    unscoped.context.user_id = Some("alice".into());
+    let mut empty_scope = mem("private row with an empty team");
+    empty_scope.visibility = Visibility::Private;
+    empty_scope.context.user_id = Some("alice".into());
+    empty_scope.context.team_id = Some(String::new().into());
+    let mut scoped = mem("private row with a project");
+    scoped.visibility = Visibility::Private;
+    scoped.context.user_id = Some("alice".into());
+    scoped.context.project_id = Some("project-a".into());
+    for row in [&unscoped, &empty_scope, &scoped] {
+        storage.upsert_memory(row).await.unwrap();
+    }
+    let ctx = OpContext {
+        visibility_ctx: ops_vc("org", "alice", Visibility::Org),
+        audit_admin: false,
+        storage: Arc::new(storage.clone()),
+        cache: Arc::new(cache),
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(5),
+        ontology: None,
+        ingest_preflight: None,
+        embedding_reindex: None,
+    };
+    let entry = entries()
+        .into_iter()
+        .find(|e| e.name == "promote_visibility")
+        .expect("promote_visibility registered");
+
+    for (row, to, scope) in [
+        (&unscoped, "project", "project_id"),
+        (&empty_scope, "team", "team_id"),
+    ] {
+        let error = (entry.handler)(
+            entry,
+            &ctx,
+            serde_json::json!({ "memory_id": hex(&row.id), "to": to }),
+        )
+        .await
+        .expect_err("a label the row has no scope for is refused");
+        assert!(
+            matches!(&error, exocortex_ops::OpError::BadInput(message) if message.contains(scope)),
+            "the missing scope is named, got {error}"
+        );
+        assert_eq!(
+            storage
+                .get_memory(&row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .visibility,
+            Visibility::Private,
+            "the refused row keeps its label"
+        );
+    }
+    assert!(
+        storage.audit_range("org", 0, 10).await.unwrap().is_empty(),
+        "a refused promotion writes no audit row"
+    );
+
+    let promoted = (entry.handler)(
+        entry,
+        &ctx,
+        serde_json::json!({ "memory_id": hex(&scoped.id), "to": "project" }),
+    )
+    .await
+    .expect("a row that carries its project promotes to project");
+    assert_eq!(promoted["visibility"], "project");
+    assert_eq!(
+        storage
+            .get_memory(&scoped.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .visibility,
+        Visibility::Project
+    );
+}
+
 /// R6-R19: the org-wide audit ledger requires an explicit administrator bit.
 #[tokio::test]
 async fn list_audit_records_denies_non_admin_context() {
