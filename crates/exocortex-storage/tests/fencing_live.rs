@@ -23,6 +23,10 @@ mod wall_clock;
 
 use wall_clock::{load_averages, scaled};
 
+/// R18-8: the plan names four attempts; the exhausted test below counts
+/// its rivals and retries in literals, so the constant is pinned here.
+const _: () = assert!(COMMIT_ORDERING_ATTEMPTS == 4);
+
 /// D90: wait for a rollback's first piece to pause. The wait scales like
 /// every other wall-clock bound, but stays inside the lease the shortest
 /// test holds (twenty seconds), and a timeout names the load.
@@ -862,7 +866,11 @@ async fn rollback_pieces_weigh_memory_rows_at_the_body_budget() {
 
 // ---- D95: an ordering loss is named and retried, never a stale lease ----
 
-/// A graph with a sixty-second Dreams lease the caller holds.
+/// A graph with a sixty-second Dreams lease the caller holds. The lease
+/// scales like every wall-clock bound (R18-9): the pause waits scale too,
+/// and four of them used to be able to outlive a fixed lease under
+/// `EXOCORTEX_TIMING_MULTIPLIER=2`, failing the exhausted test as if D95
+/// regressed.
 async fn ordering_graph(tag: &str) -> (Arc<FalkorStorage>, exocortex_storage::OwnerLease) {
     let url = falkor_url().expect("FALKOR_URL set (checked by the itest gate)");
     let s = Arc::new(
@@ -873,7 +881,7 @@ async fn ordering_graph(tag: &str) -> (Arc<FalkorStorage>, exocortex_storage::Ow
         )
         .await,
     );
-    let lease = lease_for(&s, tag, std::time::Duration::from_secs(60)).await;
+    let lease = lease_for(&s, tag, scaled(std::time::Duration::from_secs(60))).await;
     (s, lease)
 }
 
@@ -1053,12 +1061,14 @@ async fn an_exhausted_ordering_retry_answers_the_ordering_error_not_a_stale_leas
         "exhausted-cycle",
         lease.clone(),
     );
-    for overtaken in 0..COMMIT_ORDERING_ATTEMPTS {
+    // Four literal rivals and three literal retries (R18-8): derived from
+    // the constant, this passed whatever the constant said.
+    for overtaken in 0..4 {
         wait_for_paused_reservation(&s).await;
         s.upsert_batch(&[mem(90 + overtaken as u8)], &[])
             .await
             .expect("a concurrent write takes the ordering");
-        if overtaken + 1 < COMMIT_ORDERING_ATTEMPTS {
+        if overtaken + 1 < 4 {
             // Arm the next pause before releasing, so the retry's own
             // reservation pauses too.
             s.pause_next_lsn_for_testing();
@@ -1078,8 +1088,13 @@ async fn an_exhausted_ordering_retry_answers_the_ordering_error_not_a_stale_leas
     );
     assert_eq!(
         s.take_ordering_retries_for_testing(),
-        (COMMIT_ORDERING_ATTEMPTS - 1) as u64,
+        3,
         "every attempt but the last was retried"
+    );
+    assert_eq!(
+        s.take_write_attempts_for_testing(),
+        8,
+        "four attempts of the write and four rival batches (R18-5)"
     );
     s.renew_lease(&lease)
         .await
@@ -1191,6 +1206,17 @@ async fn a_rollback_piece_that_lost_commit_ordering_is_retried() {
     }
     let (s, preimages, restore, lease) =
         strengthened_graph("rollback_ordering", std::time::Duration::from_secs(60)).await;
+    let ids: Vec<RelationshipId> = preimages.iter().map(|edge| edge.id).collect();
+    // R18-7: the restore is read from the store, not from the returned
+    // bookkeeping, which cannot tell a landed restore from an empty one.
+    // Before it, every row carries two relationship assertions — the
+    // seed's and the cycle's owned change — and the current edge is the
+    // cycle's version.
+    let before = relationship_assertion_counts(&s, &ids).await;
+    assert!(
+        before.iter().all(|&count| count == 2),
+        "the seed and the cycle's change: {before:?}"
+    );
     s.pause_next_lsn_for_testing();
     let rollback = rollback_in_a_task(s.clone(), &restore, &lease).await;
     wait_for_paused_reservation(&s).await;
@@ -1208,20 +1234,39 @@ async fn a_rollback_piece_that_lost_commit_ordering_is_retried() {
         1,
         "the first piece alone was refused"
     );
-    assert_eq!(
-        records.len(),
-        preimages.len(),
-        "every row restored exactly once"
-    );
+    assert_eq!(records.len(), preimages.len(), "a record for every row");
     s.renew_lease(&lease)
         .await
         .expect("the lease was never stale");
-    let ids: Vec<RelationshipId> = preimages.iter().map(|edge| edge.id).collect();
     let restored = s.get_relationships(&ids).await.unwrap();
     assert_eq!(restored.len(), preimages.len());
     for edge in &restored {
         assert_eq!(edge.properties.evidence_count, 1, "at its preimage");
     }
+    // The restore purges the cycle's owned assertion from every row and
+    // leaves exactly the preimage's — one assertion per id, where there
+    // were two.
+    let after = relationship_assertion_counts(&s, &ids).await;
+    assert!(
+        after.iter().all(|&count| count == 1),
+        "every row restored: the assertion counts went {before:?} -> {after:?}"
+    );
+}
+
+/// R18-7: the relationship-assertion count per id, read from the store.
+async fn relationship_assertion_counts(s: &FalkorStorage, ids: &[RelationshipId]) -> Vec<u64> {
+    let mut counts = Vec::with_capacity(ids.len());
+    for id in ids {
+        counts.push(
+            one_count(
+                s,
+                "integration_relationship_assertion_count",
+                serde_json::json!({ "id": hex(&id.0) }),
+            )
+            .await,
+        );
+    }
+    counts
 }
 
 /// D95: the journal writes carry no ordering guard, so under a current lease
