@@ -1,0 +1,245 @@
+# Round 18 — review of D95, D96 and the two releases after 0.5.9 (2026-12-15)
+
+**Scope.** `7d4952c..0fc2cae` on `main`: D95, the Dreams cycle refused as
+a stale lease (`ad8ea9c`); D96, a scoped row must carry its scope
+(`b97018b`, `233dae7`, `87b41db`, `36bc525`, `27a01fe`); the two
+releases cut over them (0.5.10 at `e9540e6`, 0.5.11 at `c8cd006`) and
+their plan closures; D98's three revisions.
+
+**Why this round.** The plan's directive is a review at a wave boundary.
+The wave's locally satisfiable rows were closed (D95, D96) and the one
+row left open (D98) was parked on an owner's call.
+
+**Method.** Four read-only lens agents (correctness with performance and
+architecture folded in, security, tests, product and acceptance) over one
+`diff.patch` with a `ticket.md`, `disclosures.md` and `validation.md`.
+Every finding was read against the tree before it was accepted. The code
+fixes were landed by a write agent in a worktree of its own, as eleven
+commits, each with a test proven red without it; the coordinator then
+validated the closing tree and ran its own mutations.
+
+**Verdict.** 1 Blocking and 13 Advisory findings, all fixed; five rows
+opened with the evidence the round produced (D99 to D103); the
+compatibility fingerprint did not move. The round also found this plan
+and the two release notes saying more than the evidence in seven places;
+all are corrected in the same commit as this document.
+
+## Blocking finding
+
+**R18-1 — a row guard's refusal was reported as an ordering loss and
+retried** (correctness, security, product, tests; found independently by
+all four). D95's `classify_empty_commit` read the graph's commit
+watermark and answered "lost ordering" whenever it was at or past the
+write's ordering LSN. But a *passed* ordering guard writes the watermark
+to the write's own LSN (`SET order.value = $lsn`), and the guard is
+composed first in every write that retries. So a refusal by a later
+guard (a relationship to a missing endpoint, a fenced delete of an
+absent row) also read "at or past my LSN": the write was re-reserved and
+sent three more times and answered `mutation LSN N lost graph commit
+ordering`, where an unfenced batch had answered `atomic batch rejected:
+relationship endpoint missing` at once before D95. The repository's own
+R15-8 handling (a store guard stops a batch after an earlier clause
+wrote) was the evidence that earlier-clause writes survive a later
+clause's empty result. Fix (`4911068`): LSNs are unique per reservation,
+so a watermark *above* the write's LSN is a loss (a rival's later
+reservation committed first) and a watermark *equal* to it means the
+guard passed and a row guard refused, which is named and never retried; a
+rival committing between the refusal and the read costs attempts, never a
+wrong commit. Tests, each red with the comparison put back: an unfenced
+batch and a fenced batch with a missing endpoint under a current lease,
+and a fenced delete of an absent row, each answering its row guard's
+text with no retry.
+
+**What measuring it found (D99).** With a foreign Active journal under
+the lease, a journaled batch refused by its journal-fragment guard
+applies its rows and lands no fragment of its own: durable, unjournaled,
+and believed refused. Before this round it was also retried three times
+(four assertion rows each) and reported as a stale lease. The fragment
+guard is composed after the row parts. Not fixed here: the remedy splits
+the guard from the fragment write, in one query, with its own text.
+
+## Advisory findings
+
+**R18-2 — `promote_visibility` could still make a row nobody can read**
+(correctness, security, product). The operation sets the label without
+the draft validator, so an unscoped row promoted to `project` or `team`
+satisfied nothing R-T11b checks. Fix (`611445e`): it refuses a label the
+row has no scope for, on both surfaces. This plan's "on every write
+path" was too wide and is corrected on D96's row.
+
+**R18-3 — a corrupted retry counter could strand a region's fire**
+(security). `ACKNOWLEDGE_LUA` incremented `failed_attempts` after it had
+already removed the fire from `processing` and set `pending`; a
+non-numeric value made the increment error there, leaving the fire in
+neither queue while `pending` named it, and the engine's acknowledgement
+loop never gives up. Fix (`dc61a16`): the field is read and checked
+before the first write, as `RECORD_WRITE_LUA` does for its fields.
+
+**R18-4 — the registry's `preflight_wrapup` promised a lookup widening it
+did not perform** (correctness, security, product). Its documented
+`project_id` "widens the lookup", and `36bc525` said the registry handler
+widens with the team; only the client's MCP tool did. Fix (`bb9e154`):
+the handler widens with the batch's project and team, with parity rows
+on both surfaces.
+
+**R18-5 — "a stale lease is never retried" could not see a retry**
+(tests, product). The test observed the retry count through a counter
+production increments only on the ordering branch, and it passes on the
+pre-D95 adapter too (which already refused a stale lease), so D95's row
+overstated it as red without its change. Fix (`fd0e06e`): every retrying
+write counts its attempts independently of the verdict; the test asserts
+exactly one.
+
+**R18-6 — three retry paths had no test** (tests, product): the fenced
+discovery write, the fenced delete, and the stale-lease branch of the
+journal completion. Fix (`fd0e06e`): pause tests for each.
+
+**R18-7 — "every row restored exactly once" was asserted on bookkeeping**
+(tests). Fix (`c7ff947`): the rollback test pins its effect from the
+store. The agent established on the way that a restore creates no
+assertion of its own but purges the owned ones, two to one per id, so
+that is what the test asserts.
+
+**R18-8 — no test pinned the bound's value** (tests, product). The
+exhausted test derived its rivals and its expected retries from
+`COMMIT_ORDERING_ATTEMPTS`, so the plan's "four" was unpinned; and the
+plan, a commit message and a doc comment said four retries where the
+loops make four attempts and three re-reservations. Fix (`c7ff947`,
+`8c8203f`): four literal rivals, three literal retries, a compile-time
+pin of the constant, and comments that say what the code does.
+
+**R18-9 — a test's waits could outlive its lease** (tests). Under
+`EXOCORTEX_TIMING_MULTIPLIER=2` the exhausted test's four waits could
+exceed its fixed 60 s lease and fail as if D95 had regressed. Fix
+(`c7ff947`): the lease scales with the same multiplier.
+
+**R18-10 — the only "not delivered before due" check skipped silently
+under load** (tests). Fix (`7b56ec2`): it fails when too little of the
+deferral is left to observe.
+
+**R18-11 — one swept fixture lost its meaning** (tests). A section of
+the grouping suite promised a scope-less Project row nobody can read;
+after the sweep its row was an Org row, so its assertion held by a
+similarity tie-break. A legacy scope-less row cannot be seeded as the
+round suggested (the hint ring is filled only by validated commits, and
+R-T11b now refuses such a draft), so the section was replaced by unit
+tests on the hint's visibility rule (`2284ce3`); the next test already
+covered the narrowing end to end.
+
+**R18-12 — nothing tested the refusal that made the sweep seat a caller
+in a project** (tests). Fix (`96f5ecc`): parity rows for the pack verb
+under a project-ceiling caller with no project.
+
+**R18-13 — the ordering retry was invisible in every live log**
+(product). The retry's own line was at INFO under a default filter of
+WARN, so neither the owner's stack nor a release check could show it.
+Fix (`4b8ed99`): logged at warn, where an operator greps next to the
+stale-lease lines it replaced.
+
+## What the round corrected in the plan and the release notes
+
+- **"D95 confirmed by the check"** was larger than a zero count. 0.5.11's
+  check shows the cycle's refusal gone from that log; it cannot show a
+  retry firing (R18-13), and that run's cycle met no refusal at all. The
+  header entry, the REL15 row and the v0.5.11 note say so now.
+- **REL14 mis-attributed its two missed batches** to the store client's
+  ceiling; the log says their commits came back empty, an ordering loss
+  on the keyed import path (D100). The row and the v0.5.10 note are
+  corrected.
+- **"Evidence of nothing"** hid a class every check shows: the reasoning
+  write-back's first delivery refused by a store guard and retried once,
+  the keyed import path D95 does not cover. Both release rows name it,
+  and it is D100.
+- **The misspelling story was backwards.** The launcher reads
+  `EXOCORTEX_CHECK_REGION`, spelled correctly; the command that invoked
+  it misspelled it. The same misspelling sat in D98's row three times.
+- **REL15 overstated the graph** it ran on (25,350 edges and 1,541
+  memories, not 25,000 and 1,532) and both release rows omitted what was
+  not executed and the aimed runs' host load.
+- **D98's row had six cells in a four-column table, no wave, an Item cell
+  that kept the premise its Status cell refuted, and a "Next" entry that
+  still named the shape it had rejected.** Reshaped; parked on the
+  owner's call.
+- Three rows carried their status in the Source column (REL14, REL15,
+  D95); each has four cells now.
+
+## Mutation pass
+
+The implementing agent proved each fix red without itself (the failing
+line for each is in its report; recorded here by test): the three
+row-guard tests (R18-1), the promotion refusal on both surfaces (R18-2),
+the non-numeric counter (R18-3), the widened lookup on both surfaces
+(R18-4), the attempt counter (R18-5), the three new retry tests (R18-6),
+the rollback effect (R18-7), the loud deferral check (R18-10), the hint
+rule (R18-11), the pack-verb refusal (R18-12). The coordinator ran four
+mutations on the closing tree, each red with the crate recompiled:
+
+| # | Mutation | Tests that must go red | Result |
+|---|---|---|---|
+| FA | the classifier's comparison back to at-or-past | the unfenced and the fenced row-guard tests | red, 2 of 2 run |
+| FB | the promotion check disabled | `promote_visibility_refuses_a_label_the_row_has_no_scope_for` | red |
+| FC | the fire script's counter check disabled | `a_failed_ack_refuses_a_non_numeric_attempt_counter_before_writing` | red |
+| FD | the lookup widening removed | `preflight_wrapup_verifies_an_edge_target_in_the_batch_scope` | red |
+
+Not red by construction: R18-8's pin is a compile-time assertion; R18-9
+needs a loaded machine to observe (the test passes under the multiplier
+with its scaled lease).
+
+## Unverified questions — dispositions
+
+- *Which guard rejected in the REL13 and 0.5.10 logs?* Still not
+  established from a log; the constructed tests show the ordering guard
+  for a constructed case, and the retry now logs at warn, so the next
+  release check can say.
+- *Does a replicated FalkorDB answer the probes from a lagging replica?*
+  No deployment is known to replicate; if one does, the probes should go
+  through the primary.
+- *What bounds the retry loop's total time?* Each attempt returns its
+  pooled connection; a caller's future can sit through four attempts and
+  six probe reads. Not measured.
+- *Did the archive's node that attached to the live owner write
+  anything?* No artifact shows the attach or a write to the live home;
+  the live owner kept its one boot. The launcher refused the leftover
+  arguments.
+- *Can the client's local cache hold rows outside the caller's teams?*
+  If so, `preflight_wrapup`'s team widening resolves a memory's type in a
+  team the caller named; if the cache holds only rows delivered under
+  the caller's own context, it reveals nothing new. Not established.
+- *Does a pre-0.5.11 backup with an unscoped draft exist on the owner's
+  machine?* Unknown; the import's behaviour is D102.
+
+## Lens roster and cost
+
+Four read-only lens agents at complex tier except security, 125 tool
+calls at most, about 30 minutes wall-clock in parallel; one write agent
+for the fixes, about 45 minutes.
+
+## Validation of the closing tree
+
+`2284ce3`, Linux container: `cargo fmt --check`; workspace clippy with
+every test feature on (`-D warnings`); the workspace suite with the
+matrix features; doctests; xtask's own unit tests; the gates
+kernel-purity, fingerprint (`46282e1b…6554`, unmoved),
+compatibility-policy, seam-inventory, adapter-contract, gen-schemas,
+gen-playbook, no-llm, proto-sync, signing-hygiene, metrics-hygiene,
+dead-enforcement, auth-coverage, artifact-equivalence,
+acceptance-coverage, ontology-surfaces and write-path-parity;
+`wire-standalone`; the server's lib tests; the release-script fixture;
+and `storage-conformance` with both live legs: every step exit 0. CI on
+the pushed branch is the last gate; its run id is on the rows.
+
+## What the round leaves open
+
+- **D99** — a journaled batch refused by its journal-fragment guard
+  applies its rows and lands no fragment.
+- **D100** — the keyed import path is outside D95's classification and
+  retry; every release check logs one such refusal.
+- **D101** — a team row on the standalone topology is readable by nobody
+  (D15's call).
+- **D102** — importing an old backup that holds an unscoped draft aborts
+  the import.
+- **D103** — a failed cycle's first retry waits for the drainer's poll.
+- **D98** — the ceiling test's bound on a loaded machine (the owner's
+  call).
+- `validate_batch`'s new parameter is a second public-signature change in
+  a patch release, as round 15 recorded the first (the owner's call).
