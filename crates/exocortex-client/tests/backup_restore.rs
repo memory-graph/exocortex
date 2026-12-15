@@ -449,3 +449,82 @@ fn oversized_backup_is_rejected_without_partial_import() {
     let _init = c.read_line();
     assert_eq!(hits_of(&c.read_line()).len(), 1, "existing WAL is intact");
 }
+
+/// D102: a backup written before R-T11b may hold a project or team draft
+/// that names no scope. The import leaves that entry out and says why,
+/// and still restores every entry the current rulebook accepts.
+#[test]
+fn an_import_leaves_out_the_entries_the_rulebook_refuses_and_restores_the_rest() {
+    let src = tempdir();
+    let file = src.join("memories.json");
+    {
+        let mut c = Client::spawn_serving(&src);
+        let mut msgs = init_msgs();
+        msgs.push(end_session_msg(82));
+        c.send_all(&msgs);
+        let _init = c.read_line();
+        assert!(c.read_line().get("result").is_some());
+    }
+    assert!(Client::run_oneshot(&src, "--export", &file)
+        .status
+        .success());
+    let mut doc: exocortex_client::backup::Backup =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(doc.entries.len(), 1, "the source holds one entry");
+    let accepted_batch = doc.entries[0].batch_id.clone();
+
+    // A legacy entry first in the file: the same shape, written when a
+    // project row could name no project.
+    let mut legacy = doc.entries[0].clone();
+    legacy.session_id = "legacy-unscoped".into();
+    legacy.batch_id = "legacy-unscoped-batch".into();
+    legacy.memory_ids = vec![exocortex_kernel::MemoryId::new_v7(); legacy.memories.len()];
+    for draft in &mut legacy.memories {
+        draft.visibility = exocortex_kernel::Visibility::Project;
+        draft.context.project_id = None;
+    }
+    doc.entries.insert(0, legacy);
+    std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let dst = tempdir();
+    // The binary's composed set, which the backup's summary names.
+    let ontology = exocortex_kernel::Ontology::from_packs(vec![
+        exocortex_pack_dev_v1::pack_def(),
+        exocortex_pack_mortgage_v1::pack_def(),
+        exocortex_pack_study_v1::pack_def(),
+    ])
+    .unwrap();
+    let wal = exocortex_client::wal::Wal::open(&dst.join("wal")).unwrap();
+    let report = exocortex_client::backup::import(&wal, &ontology, &file)
+        .expect("an older backup with an unscoped draft still restores");
+    assert_eq!(report.imported, 1, "the accepted entry is restored");
+    assert_eq!(report.first_local_lsn, 1);
+    assert_eq!(report.skipped.len(), 1, "the refused entry is left out");
+    assert_eq!(
+        report.skipped[0].0, 0,
+        "named by its position in the backup"
+    );
+    assert!(
+        report.skipped[0]
+            .1
+            .contains("visibility project needs its project"),
+        "and by the rulebook's reason: {}",
+        report.skipped[0].1
+    );
+    let restored = wal.entries().unwrap();
+    assert_eq!(restored.len(), 1, "only the accepted entry reached the WAL");
+    assert_eq!(restored[0].batch_id, accepted_batch);
+    drop(wal);
+
+    // The CLI names what it left out.
+    let out = Client::run_oneshot(&dst, "--import", &file);
+    assert!(
+        out.status.success(),
+        "the import still succeeds: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 entry restored"), "{text}");
+    assert!(text.contains("left out"), "{text}");
+}

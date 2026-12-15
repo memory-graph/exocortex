@@ -56,7 +56,12 @@ All-or-nothing restore into the target data-dir's WAL:
    an convenience to warn through.
 2. **Revalidation.** Every entry's drafts pass the same kernel
    `validate_draft` the offline write path runs (W2's one rulebook).
-   Any rejection aborts the whole import.
+   An entry the rulebook refuses is left out and reported, by its
+   position and the rulebook's reason; a structurally broken entry
+   (a draft without its id) aborts the whole import.
+   *[Changed 2026-12-15 by plan row D102 (round 18): a backup written
+   before R-T11b may hold a project or team draft that names no scope,
+   and refusing it restored nothing, valid entries included.]*
 3. **Append, re-keyed, state preserved.** Entries append with fresh
    local LSNs (the target WAL keeps its own sequence); `memory_ids`,
    `batch_id`, `draft_keys`, `tags`, and `state` are preserved
@@ -94,6 +99,10 @@ All-or-nothing restore into the target data-dir's WAL:
    untouched.
 4. **Empty round trip** — export of a fresh data-dir is a valid empty
    backup; importing it is a no-op success.
+5. **Refused entries are left out, not fatal** — a backup that holds
+   an entry the current rulebook refuses restores every other entry,
+   names the refused one by position and reason, and exits zero
+   (`backup_restore.rs`).
 5. **All states ride** — an entry marked `Synced` before export is
    `Synced` after import (`states_for_test`), and does not re-drain.
 

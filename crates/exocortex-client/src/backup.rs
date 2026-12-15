@@ -82,6 +82,11 @@ pub struct ImportReport {
     pub imported: usize,
     /// The first appended local LSN (0 when nothing was imported).
     pub first_local_lsn: u64,
+    /// D102: the entries left out, each with its position in the backup
+    /// and the rulebook's reason. A backup written before a rule existed
+    /// may hold drafts the current rulebook refuses; those entries stay
+    /// out and the rest is still restored.
+    pub skipped: Vec<(usize, String)>,
 }
 
 /// Import a backup into `wal`. All-or-nothing: the format/version
@@ -89,8 +94,9 @@ pub struct ImportReport {
 /// against a different ontology is silent corruption, not a warning),
 /// and per-draft revalidation (the same `validate_draft` the offline
 /// write path runs, W2's one rulebook) all run before the first
-/// append. State rides verbatim: `Synced` never re-drains, `Failed`
-/// keeps its history.
+/// append; an entry the rulebook refuses is left out and reported
+/// (D102), never a reason to restore nothing. State rides verbatim:
+/// `Synced` never re-drains, `Failed` keeps its history.
 pub fn import(
     wal: &Wal,
     ontology: &exocortex_kernel::Ontology,
@@ -131,31 +137,40 @@ pub fn import(
         );
     }
     // Revalidate every draft against the one rulebook before touching
-    // the WAL. Any rejection aborts the whole import.
-    for (i, e) in doc.entries.iter().enumerate() {
+    // the WAL. A structurally broken entry aborts the whole import; an
+    // entry the rulebook refuses is left out and reported (D102).
+    let mut skipped = Vec::new();
+    let mut accepted = Vec::with_capacity(doc.entries.len());
+    for (i, entry) in doc.entries.into_iter().enumerate() {
         anyhow::ensure!(
-            e.memories.len() == e.memory_ids.len(),
+            entry.memories.len() == entry.memory_ids.len(),
             "entry {i}: memories/memory_ids length mismatch"
         );
-        for (j, d) in e.memories.iter().enumerate() {
+        let refusal = entry.memories.iter().enumerate().find_map(|(j, draft)| {
             exocortex_kernel::validator::validate_draft(
                 ontology,
-                d,
+                draft,
                 exocortex_kernel::validator::SourceCeiling {
                     source: "backup-import",
                     ceiling: exocortex_kernel::Visibility::Org,
                 },
             )
-            .with_context(|| format!("entry {i} draft {j} fails current-ontology validation"))?;
+            .err()
+            .map(|error| format!("entry {i} draft {j} fails current-ontology validation: {error}"))
+        });
+        match refusal {
+            Some(reason) => skipped.push((i, reason)),
+            None => accepted.push(entry),
         }
     }
-    let imported = doc.entries.len();
+    let imported = accepted.len();
     let first = wal
-        .append_imported_batch(doc.entries)
+        .append_imported_batch(accepted)
         .context("atomically append imported backup")?;
     Ok(ImportReport {
         imported,
         first_local_lsn: first,
+        skipped,
     })
 }
 

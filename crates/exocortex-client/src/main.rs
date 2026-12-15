@@ -279,9 +279,17 @@ fn main() -> anyhow::Result<()> {
         let wal = wal::Wal::open(&data_dir.join("wal"))?;
         let report = exocortex_client::backup::import(&wal, &ontology, path)?;
         println!(
-            "{} entries restored (first local_lsn {})",
-            report.imported, report.first_local_lsn
+            "{} entr{} restored (first local_lsn {})",
+            report.imported,
+            if report.imported == 1 { "y" } else { "ies" },
+            report.first_local_lsn
         );
+        // D102: an older backup may hold drafts the current rulebook
+        // refuses; they are left out, never a reason to restore nothing,
+        // and every one of them is named.
+        for (entry, reason) in &report.skipped {
+            println!("left out, entry {entry}: {reason}");
+        }
         return Ok(());
     }
 
