@@ -1287,8 +1287,7 @@ mod tests {
 
     /// The every-project wildcard is the standalone principal's form: a
     /// subscriber holding it is a member of every project, so a discovery
-    /// in a concrete region reaches it. The region check compared project
-    /// ids exactly, so that subscriber never received one.
+    /// in a concrete region reaches it.
     #[test]
     fn a_wildcard_subscriber_receives_a_discovery_in_a_concrete_region() {
         let now = chrono::Utc::now();

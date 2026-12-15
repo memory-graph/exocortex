@@ -1154,6 +1154,34 @@ mod tests {
     }
 
     #[test]
+    fn a_constrained_runtime_never_covers_a_side_the_graph_pinned_open() {
+        // The shape the D61 pin would have: a graph that pinned Answers'
+        // from-side open (the wildcard) meets a runtime that lists types
+        // there. That is a narrowing, and no narrowing advances a pin.
+        let mut pinned_pack = fixture_pack();
+        for t in pinned_pack.type_triples.iter_mut() {
+            if t.kind == crate::RelKindId(0x8000_0000) {
+                t.from_types = None;
+                t.to_types = Some(vec![0]);
+            }
+        }
+        let pinned_onto = Ontology::from_packs(vec![pinned_pack]).expect("valid");
+        let pinned = PinnedOntology::describing(&pinned_onto);
+        let mut constrained = fixture_pack();
+        for t in constrained.type_triples.iter_mut() {
+            if t.kind == crate::RelKindId(0x8000_0000) {
+                t.from_types = Some(vec![1, 2]);
+                t.to_types = Some(vec![0]);
+            }
+        }
+        let runtime = Ontology::from_packs(vec![constrained]).expect("valid");
+        assert!(matches!(
+            admit_node_graph(PersistedPin::V2(Box::new(pinned)), &runtime),
+            Err(CompatibilityError::NotASuperset { .. })
+        ));
+    }
+
+    #[test]
     fn node_graph_policy_advances_on_endpoint_widening() {
         // The D61 Answers-widening shape: a graph pinned under a
         // narrow triple must advance onto a runtime that widened the

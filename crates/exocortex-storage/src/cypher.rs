@@ -1269,6 +1269,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         id: "get_visible_memories_by_ids",
         read_only: true,
         required_params: &[
+            "every_project",
             "ids",
             "max_visibility",
             "org_id",
@@ -1283,12 +1284,14 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND m.tenant_id = $org_id
               AND (m.visibility >= 3
                    OR (m.visibility = 0 AND m.user_id = $user_id)
-                   OR (m.visibility = 1 AND m.project_id IN $project_ids)
+                   OR (m.visibility = 1 AND ($every_project OR m.project_id IN $project_ids))
                    OR (m.visibility = 2 AND m.team_id IN $team_ids))
             RETURN m
         "#,
     });
 
+    // §17.2: a visibility prefilter cannot list every project, so the
+    // every-project wildcard reaches these four reads as its own flag.
     // D91: a region is read a page at a time behind one cursor. One query
     // for a whole region outlived the store client's response ceiling while
     // decoding a reply of about ten thousand rows, although the store had
@@ -1347,6 +1350,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         id: "traverse_one_hop_out",
         read_only: true,
         required_params: &[
+            "every_project",
             "frontier",
             "kind_labels",
             "max_nodes",
@@ -1365,19 +1369,19 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND r.visibility <= $max_visibility
               AND (a.visibility >= 3
                    OR (a.visibility = 0 AND a.user_id = $user_id)
-                   OR (a.visibility = 1 AND a.project_id IN $project_ids)
+                   OR (a.visibility = 1 AND ($every_project OR a.project_id IN $project_ids))
                    OR (a.visibility = 2 AND a.team_id IN $team_ids))
               AND (b.visibility >= 3
                    OR (b.visibility = 0 AND b.user_id = $user_id)
-                   OR (b.visibility = 1 AND b.project_id IN $project_ids)
+                   OR (b.visibility = 1 AND ($every_project OR b.project_id IN $project_ids))
                    OR (b.visibility = 2 AND b.team_id IN $team_ids))
               AND (r.visibility >= 3
                    OR (r.visibility = 0 AND
                        ((a.visibility = 0 AND a.user_id = $user_id) OR
                         (b.visibility = 0 AND b.user_id = $user_id)))
                    OR (r.visibility = 1 AND
-                       ((a.visibility = 1 AND a.project_id IN $project_ids) OR
-                        (b.visibility = 1 AND b.project_id IN $project_ids)))
+                       ((a.visibility = 1 AND ($every_project OR a.project_id IN $project_ids)) OR
+                        (b.visibility = 1 AND ($every_project OR b.project_id IN $project_ids))))
                    OR (r.visibility = 2 AND
                        ((a.visibility = 2 AND a.team_id IN $team_ids) OR
                         (b.visibility = 2 AND b.team_id IN $team_ids))))
@@ -1389,6 +1393,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         id: "traverse_one_hop_in",
         read_only: true,
         required_params: &[
+            "every_project",
             "frontier",
             "kind_labels",
             "max_nodes",
@@ -1407,19 +1412,19 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND r.visibility <= $max_visibility
               AND (a.visibility >= 3
                    OR (a.visibility = 0 AND a.user_id = $user_id)
-                   OR (a.visibility = 1 AND a.project_id IN $project_ids)
+                   OR (a.visibility = 1 AND ($every_project OR a.project_id IN $project_ids))
                    OR (a.visibility = 2 AND a.team_id IN $team_ids))
               AND (b.visibility >= 3
                    OR (b.visibility = 0 AND b.user_id = $user_id)
-                   OR (b.visibility = 1 AND b.project_id IN $project_ids)
+                   OR (b.visibility = 1 AND ($every_project OR b.project_id IN $project_ids))
                    OR (b.visibility = 2 AND b.team_id IN $team_ids))
               AND (r.visibility >= 3
                    OR (r.visibility = 0 AND
                        ((a.visibility = 0 AND a.user_id = $user_id) OR
                         (b.visibility = 0 AND b.user_id = $user_id)))
                    OR (r.visibility = 1 AND
-                       ((a.visibility = 1 AND a.project_id IN $project_ids) OR
-                        (b.visibility = 1 AND b.project_id IN $project_ids)))
+                       ((a.visibility = 1 AND ($every_project OR a.project_id IN $project_ids)) OR
+                        (b.visibility = 1 AND ($every_project OR b.project_id IN $project_ids))))
                    OR (r.visibility = 2 AND
                        ((a.visibility = 2 AND a.team_id IN $team_ids) OR
                         (b.visibility = 2 AND b.team_id IN $team_ids))))
@@ -1446,6 +1451,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
         id: "find_by_entity",
         read_only: true,
         required_params: &[
+            "every_project",
             "entity_id",
             "limit",
             "max_visibility",
@@ -1466,7 +1472,7 @@ pub static TEMPLATES: Lazy<HashMap<&'static str, Template>> = Lazy::new(|| {
               AND m.tenant_id = $org_id
               AND (m.visibility >= 3
                    OR (m.visibility = 0 AND m.user_id = $user_id)
-                   OR (m.visibility = 1 AND m.project_id IN $project_ids)
+                   OR (m.visibility = 1 AND ($every_project OR m.project_id IN $project_ids))
                    OR (m.visibility = 2 AND m.team_id IN $team_ids))
               AND (size($memory_types) = 0 OR m.memory_type_id IN $memory_types)
               AND ($has_project = false OR m.project_id = $project_id)

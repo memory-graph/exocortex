@@ -2289,6 +2289,34 @@ fn strip_comments_and_strings(source: &str) -> String {
 ///
 /// Row shape: (obligation, crate, file, canary).
 pub(crate) const ADAPTER_CONTRACT: &[(&str, &str, &str, &str)] = &[
+    // D12: an adapter's durable cursor goes through the SDK's durable
+    // write (a temp name of each save's own, flushed before the rename):
+    // the SDK keeps the flush, and no adapter main writes a cursor its
+    // own way.
+    (
+        "cursor-durable",
+        "exocortex-adapter-sdk",
+        "src/lib.rs",
+        "file.sync_all()",
+    ),
+    (
+        "cursor-durable",
+        "exocortex-adapter-git",
+        "src/main.rs",
+        "exocortex_adapter_sdk::save_cursor_durable(path, value)",
+    ),
+    (
+        "cursor-durable",
+        "exocortex-adapter-github",
+        "src/main.rs",
+        "exocortex_adapter_sdk::save_cursor_durable(path, value)",
+    ),
+    (
+        "cursor-durable",
+        "exocortex-adapter-linear",
+        "src/main.rs",
+        "exocortex_adapter_sdk::save_cursor_durable(path, value)",
+    ),
     // (a) Projection discipline — every workspace adapter declares one.
     (
         "projection-declared",

@@ -2067,6 +2067,38 @@ itest!(atomic_schema_guard_refuses_fingerprint_mutation_directly, {
     assert_eq!(schema.rows, vec![serde_json::json!([2])]);
 });
 
+itest!(a_wildcard_scope_reads_project_rows_through_the_store, {
+    let s = connect("wildcard-project-read").await;
+    let mut row = mem("wildcard-project-row", 0, Visibility::Project);
+    row.context.project_id = Some("project-1".into());
+    s.upsert_memory(&row).await.unwrap();
+    let mut wildcard = VisibilityContext {
+        user_id: "alice".into(),
+        org_id: "test-org".into(),
+        project_ids: Default::default(),
+        team_ids: Default::default(),
+        max_visibility: Visibility::Org,
+    };
+    wildcard.project_ids.push("*".into());
+    let visible = s.get_visible_memories(&[row.id], &wildcard).await.unwrap();
+    assert_eq!(
+        visible.len(),
+        1,
+        "the every-project wildcard reads a project row through the store"
+    );
+    let mut outsider = wildcard.clone();
+    outsider.project_ids.clear();
+    outsider.project_ids.push("project-2".into());
+    assert_eq!(
+        s.get_visible_memories(&[row.id], &outsider)
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "another project's member still does not see it"
+    );
+});
+
 itest!(
     discovery_acceptance_is_scoped_consumed_and_audited_atomically,
     {

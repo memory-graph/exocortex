@@ -244,6 +244,12 @@ fn memory_from_value(v: &FalkorValue) -> Result<Memory, StorageError> {
     serde_json::from_str(json).map_err(|e| StorageError::Backend(format!("bad props_json: {e}")))
 }
 
+/// §17.2: the every-project wildcard in a caller's grants opens the Cypher
+/// project prefilters, which `IN $project_ids` alone cannot.
+fn every_project(vc: &VisibilityContext) -> bool {
+    vc.project_ids.iter().any(|id| id == "*")
+}
+
 fn memories_by_id(
     rows: &[Vec<FalkorValue>],
 ) -> Result<std::collections::HashMap<MemoryId, Memory>, StorageError> {
@@ -3612,10 +3618,10 @@ impl Storage for FalkorStorage {
             || proposal.proposed_visibility > proposal.caller_scope.max_visibility
             || (!proposal.region.project.is_empty()
                 && proposal.region.project != "*"
-                && !proposal
-                    .caller_scope
-                    .project_ids
-                    .contains(&proposal.region.project))
+                && !crate::types::project_granted(
+                    &proposal.region.project,
+                    &proposal.caller_scope.project_ids,
+                ))
         {
             return Err(StorageError::ProposalMismatch);
         }
@@ -4082,6 +4088,7 @@ impl Storage for FalkorStorage {
                     "user_id": vc.user_id,
                     "project_ids": vc.project_ids,
                     "team_ids": vc.team_ids,
+                    "every_project": every_project(vc),
                 }),
                 true,
             )
@@ -4277,6 +4284,7 @@ impl Storage for FalkorStorage {
             "user_id": spec.visibility_ctx.user_id,
             "project_ids": spec.visibility_ctx.project_ids,
             "team_ids": spec.visibility_ctx.team_ids,
+            "every_project": every_project(&spec.visibility_ctx),
             });
             let mut rows = Vec::new();
             if matches!(spec.direction, Direction::Out | Direction::Both) {
@@ -4327,6 +4335,7 @@ impl Storage for FalkorStorage {
             "user_id": filter.visibility_ctx.user_id,
             "project_ids": filter.visibility_ctx.project_ids,
             "team_ids": filter.visibility_ctx.team_ids,
+            "every_project": every_project(&filter.visibility_ctx),
             "memory_types": filter.memory_types,
             "project_id": project_id,
             "has_project": filter.project_id.is_some(),

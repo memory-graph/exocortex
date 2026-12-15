@@ -506,8 +506,10 @@ async fn authenticated_principal_is_required_and_authoritatively_scopes_writes()
     registration.extensions_mut().insert(principal.clone());
     srv.register_source(registration).await.unwrap();
 
-    let scoped_batch = |project_id: &str, batch_id: &str| {
-        let mut b = batch(vec![draft("scoped", "Fix", 1)]);
+    // Each row carries its draft key in its title, so the stream lookup
+    // below finds the one it means and never a sibling of the same title.
+    let scoped_batch = |key: &str, project_id: &str, batch_id: &str| {
+        let mut b = batch(vec![draft(key, "Fix", 1)]);
         b.batch_id = batch_id.into();
         b.ontology_fingerprint = srv.ontology.fingerprint.0.to_vec();
         b.producer.as_mut().unwrap().client_metadata =
@@ -521,7 +523,7 @@ async fn authenticated_principal_is_required_and_authoritatively_scopes_writes()
         sign(b, [5u8; 32])
     };
 
-    let mut forbidden = tonic::Request::new(scoped_batch("forbidden", "scope-forbidden"));
+    let mut forbidden = tonic::Request::new(scoped_batch("scoped", "forbidden", "scope-forbidden"));
     forbidden.extensions_mut().insert(principal.clone());
     let denied = srv.submit(forbidden).await.unwrap().into_inner();
     assert!(denied
@@ -529,7 +531,7 @@ async fn authenticated_principal_is_required_and_authoritatively_scopes_writes()
         .iter()
         .any(|row| row.code == RejectCode::VisibilityWidening as i32));
 
-    let mut allowed = tonic::Request::new(scoped_batch("allowed", "scope-allowed"));
+    let mut allowed = tonic::Request::new(scoped_batch("scoped", "allowed", "scope-allowed"));
     allowed.extensions_mut().insert(principal.clone());
     let accepted = srv.submit(allowed).await.unwrap().into_inner();
     assert!(accepted.accepted > 0, "{:?}", accepted.rejections);
@@ -539,7 +541,7 @@ async fn authenticated_principal_is_required_and_authoritatively_scopes_writes()
     // project, and authors one there too.
     let mut wildcard = principal;
     wildcard.project_ids = ["*".into()].into_iter().collect();
-    let mut widened = tonic::Request::new(scoped_batch("any-project", "scope-wildcard"));
+    let mut widened = tonic::Request::new(scoped_batch("widened", "any-project", "scope-wildcard"));
     widened.extensions_mut().insert(wildcard);
     let accepted = srv.submit(widened).await.unwrap().into_inner();
     assert!(
@@ -548,16 +550,30 @@ async fn authenticated_principal_is_required_and_authoritatively_scopes_writes()
         accepted.rejections
     );
 
+    // One pass: the stream's order is not the commit order, so neither
+    // row is looked for before the other.
+    let mut scoped = None;
+    let mut widened = None;
     let mut memories = srv.storage.stream_all_memories().await;
-    let scoped = loop {
-        let memory = memories.next().await.unwrap().unwrap();
-        if memory.title.as_str() == "title scoped" {
-            break memory;
+    while let Some(memory) = memories.next().await {
+        let memory = memory.unwrap();
+        match memory.title.as_str() {
+            "title scoped" => scoped = Some(memory),
+            "title widened" => widened = Some(memory),
+            _ => {}
         }
-    };
+    }
+    let scoped = scoped.expect("the listed project's row was committed");
     assert_eq!(scoped.context.tenant_id.as_deref(), Some("org"));
     assert_eq!(scoped.context.user_id.as_deref(), Some("alice"));
     assert_eq!(scoped.context.project_id.as_deref(), Some("allowed"));
+    let widened = widened.expect("the wildcard principal's row was committed");
+    assert_eq!(
+        widened.context.project_id.as_deref(),
+        Some("any-project"),
+        "the wildcard principal's row landed in the project it named"
+    );
+    assert_eq!(widened.context.user_id.as_deref(), Some("alice"));
 }
 
 #[tokio::test]

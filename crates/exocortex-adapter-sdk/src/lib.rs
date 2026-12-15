@@ -950,18 +950,44 @@ fn write_and_sync(path: &std::path::Path, value: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// The directory a rename in `path` lands in. A bare file name has an
+/// empty parent, which opens nothing; its directory is the working one.
+fn cursor_directory(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
 /// The rename is durable only once the directory entry is on disk.
 #[cfg(unix)]
 fn sync_parent_directory(path: &std::path::Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(directory) = std::fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
+    if let Ok(directory) = std::fs::File::open(cursor_directory(path)) {
+        let _ = directory.sync_all();
     }
 }
 
 #[cfg(not(unix))]
 fn sync_parent_directory(_path: &std::path::Path) {}
+
+#[cfg(test)]
+mod cursor_directory_tests {
+    use super::cursor_directory;
+    use std::path::Path;
+
+    /// The adapter binaries' default cursor path is a bare file name; its
+    /// parent is the empty path, which no open can flush.
+    #[test]
+    fn a_bare_cursor_name_belongs_to_the_working_directory() {
+        assert_eq!(
+            cursor_directory(Path::new("linear-adapter.cursor")),
+            Path::new(".")
+        );
+        assert_eq!(
+            cursor_directory(Path::new("a/b/c.cursor")),
+            Path::new("a/b")
+        );
+    }
+}
 
 #[cfg(test)]
 mod feature_canary {

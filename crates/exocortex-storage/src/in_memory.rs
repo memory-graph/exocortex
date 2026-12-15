@@ -1412,10 +1412,10 @@ impl Storage for InMemoryStorage {
             || proposal.proposed_visibility > proposal.caller_scope.max_visibility
             || (!proposal.region.project.is_empty()
                 && proposal.region.project != "*"
-                && !proposal
-                    .caller_scope
-                    .project_ids
-                    .contains(&proposal.region.project))
+                && !crate::types::project_granted(
+                    &proposal.region.project,
+                    &proposal.caller_scope.project_ids,
+                ))
         {
             return Err(StorageError::ProposalMismatch);
         }
@@ -2952,6 +2952,54 @@ mod atomic_fence_tests {
         let new = rx.await.unwrap().unwrap();
         assert!(new.epoch > old.epoch);
         assert!(storage.get_memory(&row.id).await.unwrap().is_some());
+    }
+
+    /// §17.2: the every-project wildcard is membership where a discovery
+    /// proposal is scoped too, not only on the read paths; another project's
+    /// member still may not propose there.
+    #[tokio::test]
+    async fn a_wildcard_caller_may_propose_a_discovery_in_a_concrete_region() {
+        let ontology = std::sync::Arc::new(
+            exocortex_kernel::Ontology::from_packs(vec![exocortex_pack_dev_v1::pack_def()])
+                .unwrap(),
+        );
+        let storage = InMemoryStorage::new(ontology);
+        let wildcard_record = discovery("proposed-wildcard");
+        storage.store_discovery(&wildcard_record).await.unwrap();
+        let mut wildcard = org_visibility_ctx("org", "user");
+        wildcard.project_ids = ["*".into()].into_iter().collect();
+        storage
+            .create_discovery_proposal(&DiscoveryProposal {
+                discovery_id: wildcard_record.discovery_id.clone(),
+                region: wildcard_record.region.clone(),
+                from: wildcard_record.from,
+                to: wildcard_record.to,
+                kind: exocortex_kernel::kinds::CAUSES,
+                proposed_visibility: Visibility::Project,
+                caller_scope: wildcard,
+                issued_at: wildcard_record.discovered_at,
+            })
+            .await
+            .expect("the wildcard is membership in every project");
+        let outsider_record = discovery("proposed-outsider");
+        storage.store_discovery(&outsider_record).await.unwrap();
+        let mut outsider = org_visibility_ctx("org", "user");
+        outsider.project_ids = ["elsewhere".into()].into_iter().collect();
+        assert!(matches!(
+            storage
+                .create_discovery_proposal(&DiscoveryProposal {
+                    discovery_id: outsider_record.discovery_id.clone(),
+                    region: outsider_record.region.clone(),
+                    from: outsider_record.from,
+                    to: outsider_record.to,
+                    kind: exocortex_kernel::kinds::CAUSES,
+                    proposed_visibility: Visibility::Project,
+                    caller_scope: outsider,
+                    issued_at: outsider_record.discovered_at,
+                })
+                .await,
+            Err(StorageError::ProposalMismatch)
+        ));
     }
 
     #[tokio::test]

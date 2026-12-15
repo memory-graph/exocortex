@@ -472,10 +472,11 @@ pub struct DiscoveryAcceptance {
     pub audit: AuditEvent,
 }
 
-/// §17.2 project membership, the one check every path runs: reading a
-/// project row, delivering a discovery, and ingest's write-time widening
-/// check. A literal `"*"` grant is the every-project membership (the
-/// standalone principal's form).
+/// §17.2 project membership, the one check the Rust paths run: reading a
+/// row or an edge, delivering or proposing a discovery, and ingest's
+/// write-time widening check. The Cypher read prefilters honor the same
+/// wildcard through `$every_project`. A literal `"*"` grant is the
+/// every-project membership (the standalone principal's form).
 pub fn project_granted(project: &str, granted: &[impl AsRef<str>]) -> bool {
     granted
         .iter()

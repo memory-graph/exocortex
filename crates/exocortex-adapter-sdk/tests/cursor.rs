@@ -140,11 +140,11 @@ async fn missing_cursor_is_no_cursor_corrupt_is_hard_error() {
     );
 }
 
-/// D12: the cursor's temp file is the save's own. A stale `c.tmp` (here
+/// D12: the cursor's temp path is the save's own. A stale `c.tmp` (here
 /// a directory some other process left) must not block the save, and no
 /// temp file of the save stays behind.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stale_temp_file_does_not_block_the_cursor_save() {
+async fn a_stale_temp_path_does_not_block_the_cursor_save() {
     let dir = tempfile::tempdir().unwrap();
     let cursor = dir.path().join("c.cursor");
     std::fs::create_dir(cursor.with_extension("tmp")).unwrap();
